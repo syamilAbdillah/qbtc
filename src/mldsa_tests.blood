@@ -1,0 +1,90 @@
+namespace qbtc.mldsa
+
+priv fn hex_of(d: [u8]) -> str {
+    let out: str = ""
+    for b in d {
+        out.push(std.text.from_utf8_lossy([std.enc.hex_digit_lower((b >> 4).to_u64()), std.enc.hex_digit_lower((b & 15).to_u64())]))
+    }
+    out
+}
+
+test "keys and signatures match OpenSSL byte for byte" {
+    let zero: [u8; 32] = [0; 32]
+    for v in OPENSSL_VECTORS {
+        let sk = keygen(std.crypto.sha256("seed ${v.0}"))
+        assert hex_of(std.crypto.sha256(sk.public)) == v.1
+        let sig: Vec<u8> = sign(sk, "message ${v.0}", zero)
+        assert sig.len() == SIG_LEN
+        assert hex_of(std.crypto.sha256(sig)) == v.2
+        assert verify(sk.public, "message ${v.0}", sig)
+    }
+}
+
+test "tampering anywhere breaks a signature" {
+    let sk = keygen(std.crypto.sha256("tamper"))
+    let other = keygen(std.crypto.sha256("other"))
+    let sig: Vec<u8> = sign(sk, "pay bob", std.crypto.sha256("rnd"))
+    assert verify(sk.public, "pay bob", sig)
+    assert !verify(sk.public, "pay eve", sig)
+    assert !verify(other.public, "pay bob", sig)
+    assert !verify(sk.public, "pay bob", sig[0..SIG_LEN - 1])
+    for at in 0..SIG_LEN {
+        if at % 97 == 0 || at >= SIG_LEN - 84 {
+            let bad: Vec<u8> = sig.clone()
+            bad[at] = bad[at] ^ 1
+            assert !verify(sk.public, "pay bob", bad)
+        }
+    }
+}
+
+test "garbage input is refused without trapping" {
+    let sk = keygen(std.crypto.sha256("garbage"))
+    for i in 0..40 {
+        let junk: Vec<u8> = std.crypto.shake256("junk $i", SIG_LEN)
+        assert !verify(sk.public, "x", junk)
+        assert !verify(std.crypto.shake256("pk $i", PK_LEN), "x", junk)
+    }
+}
+
+test "ML-DSA-87 keys and signatures match OpenSSL byte for byte" {
+    let zero: [u8; 32] = [0; 32]
+    for v in OPENSSL_VECTORS_87 {
+        let sk = keygen87(std.crypto.sha256("seed ${v.0}"))
+        assert sk.public.len() == PK87_LEN
+        assert hex_of(std.crypto.sha256(sk.public)) == v.1
+        let sig: Vec<u8> = sign(sk, "message ${v.0}", zero)
+        assert sig.len() == SIG87_LEN
+        assert hex_of(std.crypto.sha256(sig)) == v.2
+        assert verify(sk.public, "message ${v.0}", sig)
+    }
+}
+
+test "ML-DSA-87 rejects tampering, wrong keys and mixed parameter sets" {
+    let sk = keygen87(std.crypto.sha256("tamper 87"))
+    let other = keygen87(std.crypto.sha256("other 87"))
+    let sig: Vec<u8> = sign(sk, "pay bob", std.crypto.sha256("rnd"))
+    assert verify(sk.public, "pay bob", sig)
+    assert !verify(sk.public, "pay eve", sig)
+    assert !verify(other.public, "pay bob", sig)
+    assert !verify(sk.public, "pay bob", sig[0..SIG87_LEN - 1])
+    assert !verify(sk.public[0..PK87_LEN - 1], "pay bob", sig)
+    for at in 0..SIG87_LEN {
+        if at % 211 == 0 || at >= SIG87_LEN - 84 {
+            let bad: Vec<u8> = sig.clone()
+            bad[at] = bad[at] ^ 1
+            assert !verify(sk.public, "pay bob", bad)
+        }
+    }
+    // A 44 key/signature pair can't pass as 87, and vice versa.
+    let sk44 = keygen(std.crypto.sha256("tamper 44"))
+    let sig44: Vec<u8> = sign(sk44, "pay bob", std.crypto.sha256("rnd"))
+    assert !verify(sk44.public, "pay bob", sig)
+    assert !verify(sk.public, "pay bob", sig44)
+    assert !verify(sk44.public, "pay bob", sig[0..SIG_LEN])
+    let padded = sig44.clone()
+    for _ in sig44.len()..SIG87_LEN { padded.push(0) }
+    assert !verify(sk.public, "pay bob", padded)
+    let junk: Vec<u8> = std.crypto.shake256("junk 87", SIG87_LEN)
+    assert !verify(sk.public, "x", junk)
+    assert !verify(std.crypto.shake256("pk 87", PK87_LEN), "x", sig)
+}

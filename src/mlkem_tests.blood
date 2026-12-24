@@ -1,0 +1,29 @@
+namespace qbtc.mlkem
+
+test "keys, ciphertexts and secrets match OpenSSL, tampered ones included" {
+    for v in OPENSSL_VECTORS {
+        let sk = keygen(std.crypto.sha512("kem seed ${v.0}"))
+        assert std.enc.hex_str(std.crypto.sha256(sk.public)) == v.1
+        let .Some(sent) = encapsulate(sk.public, std.crypto.sha256("kem message ${v.0}")) else {
+            assert false
+            return
+        }
+        assert std.enc.hex_str(std.crypto.sha256(sent.0)) == v.2
+        assert std.enc.hex_str(sent.1) == v.3
+        assert std.enc.hex_str(decapsulate(sk, sent.0)) == v.3
+        let bad: Vec<u8> = sent.0.clone()
+        bad[0] = bad[0] ^ 1
+        assert std.enc.hex_str(decapsulate(sk, bad)) == v.4
+    }
+}
+
+test "malformed public keys are refused" {
+    let sk = keygen(std.crypto.sha512("x"))
+    let m = std.crypto.sha256("m")
+    assert encapsulate(sk.public[0..1567], m) is .None
+    // The first coefficient becomes 4095, which is not below Q.
+    let bad: Vec<u8> = sk.public.clone()
+    bad[0] = 255
+    bad[1] = bad[1] | 15
+    assert encapsulate(bad, m) is .None
+}

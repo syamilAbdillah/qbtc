@@ -1,0 +1,145 @@
+/// Encryption between two nodes, as a layer under the protocol: bytes in, bytes out, no sockets.
+///
+/// The dialler sends a fresh ML-KEM-1024 key, the other side answers with a secret locked to it, and both
+/// derive one AES-256-GCM key per direction. The keys live as long as the connection, so traffic recorded
+/// today can't be read later, not even with a quantum computer.
+///
+/// Nobody proves who they are. That stops everyone who only listens, but not someone able to sit in
+/// between and speak to both sides.
+///
+/// Record: length of the sealed part (u32), sealed part. The nonce is the record's number, so a record
+/// that's dropped, repeated or moved doesn't open.
+namespace qbtc
+
+priv const GREETING: str = "qbtc-kem1024-aes256gcm-1\n"
+priv const MAX_RECORD: u64 = 65536
+priv const SEAL_BYTES: u64 = 16
+
+pub struct Secure {
+    /// Ours to unlock the answer with; only on the side that dialled, and only until it has arrived.
+    priv secret: Option<mlkem.SecretKey>
+    /// The answering side's randomness.
+    priv random: Vec<u8>
+    priv send_key: Option<std.crypto.AesGcmKey>
+    priv receive_key: Option<std.crypto.AesGcmKey>
+    priv sent: u64
+    priv received: u64
+    /// Received but not yet complete.
+    priv raw: std.bytes.Bytes
+}
+
+/// The dialling side, from 64 random bytes. Its first message goes to `wire`.
+pub fn Secure.dial(random: [u8], mut wire: std.bytes.Bytes) -> Secure requires random.len == 64 {
+    let sk = mlkem.keygen(random)
+    wire.push_str(GREETING)
+    wire.push_bytes(sk.public)
+    Secure { secret: .Some(move sk), random: [], send_key: .None, receive_key: .None, sent: 0, received: 0, raw: std.bytes.Bytes.new() }
+}
+
+/// The answering side, from 32 random bytes.
+pub fn Secure.answer(random: [u8]) -> Secure requires random.len == 32 {
+    Secure { secret: .None, random: random.to_vec(), send_key: .None, receive_key: .None, sent: 0, received: 0, raw: std.bytes.Bytes.new() }
+}
+
+/// Whether both sides have the keys as far as we can tell.
+pub fn Secure.ready(s: Secure) -> bool { s.send_key is .Some(_) }
+
+/// One key per direction, bound to everything said so far.
+priv fn Secure.derive(mut s: Secure, public: [u8], cipher: [u8], shared: [u8], dialled: bool) -> bool {
+    let salt = hash512(GREETING, public, cipher)
+    let prk = std.crypto.hkdf_sha384_extract(salt, shared)
+    try {
+        let keys: Vec<u8> = std.crypto.hkdf_sha384_expand(prk, "qbtc transport keys", 64)?
+        let forth = std.crypto.AesGcmKey.new(keys[0..32])?
+        let back = std.crypto.AesGcmKey.new(keys[32..64])?
+        s.send_key = .Some(if dialled { forth } else { back })
+        s.receive_key = .Some(if dialled { back } else { forth })
+        true
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => false
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false
+    }
+}
+
+priv fn nonce_of(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8 { out[4 + i] = ((n >> (8 * i)) & 255).to_u8() }
+    out
+}
+
+/// Encrypts `plain` onto the end of `wire`. Only once `ready`.
+pub fn Secure.seal(mut s: Secure, plain: [u8], mut wire: std.bytes.Bytes) {
+    let .Some(key) = s.send_key else { return }
+    let at: u64 = 0
+    while at < plain.len() {
+        let end: u64 = std.num.min(at + MAX_RECORD, plain.len())
+        let head = std.bytes.Bytes.new()
+        head.push_u32_le((end - at + SEAL_BYTES).to_u32())
+        wire.push_bytes(head)
+        key.seal(nonce_of(s.sent), head, plain[at..end], mut wire) ?? ()
+        s.sent += 1
+        at = end
+    }
+}
+
+/// Takes bytes off the network in whatever pieces they come. Decrypted ones go to `plain`, and our side
+/// of the handshake to `wire`. Answers why to hang up, or nothing.
+pub fn Secure.receive(mut s: Secure, data: [u8], mut plain: std.bytes.Bytes, mut wire: std.bytes.Bytes) -> str {
+    s.raw.push_bytes(data)
+    if !s.ready() {
+        let why: str = s.shake(mut wire)
+        if !why.is_empty() || !s.ready() { return why }
+    }
+    let .Some(key) = s.receive_key else { return "" }
+    let used: u64 = 0
+    let fault = ""
+    loop {
+        let r = std.bytes.Reader.new(s.raw.view_range(used, s.raw.len()))
+        let .Some(size) = r.u32_le() else { break }
+        let len: u64 = size.to_u64()
+        if len <= SEAL_BYTES || len > MAX_RECORD + SEAL_BYTES {
+            fault = "sent a malformed record"
+            break
+        }
+        let .Some(sealed) = r.take(len) else { break }
+        let head = std.bytes.Bytes.new()
+        head.push_u32_le(size)
+        let ok: bool = try {
+            key.open(nonce_of(s.received), head, sealed, mut plain)?
+            true
+        } catch {
+            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false
+        }
+        if !ok {
+            fault = "sent a record that was tampered with"
+            break
+        }
+        s.received += 1
+        used += 4 + len
+    }
+    s.raw.consume(used)
+    fault
+}
+
+priv fn Secure.shake(mut s: Secure, mut wire: std.bytes.Bytes) -> str {
+    if s.secret is .Some(sk) {
+        if s.raw.len() < mlkem.CIPHER_LEN { return "" }
+        let cipher: Vec<u8> = s.raw.view_range(0, mlkem.CIPHER_LEN).to_vec()
+        s.raw.consume(mlkem.CIPHER_LEN)
+        let shared = mlkem.decapsulate(sk, cipher)
+        let public: Vec<u8> = sk.public.clone()
+        s.secret = .None
+        return if s.derive(public, cipher, shared, true) { "" } else { "can't agree on keys" }
+    }
+    // A stranger is recognized by its first byte, not after it has sent a whole key's worth.
+    let greeting: [u8] = std.bytes.of_str(GREETING)
+    for i in 0..std.num.min(greeting.len(), s.raw.len()) { if s.raw.byte(i) != greeting[i] { return "doesn't speak qbtc" } }
+    let end: u64 = greeting.len() + mlkem.PUBLIC_LEN
+    if s.raw.len() < end { return "" }
+    let public: Vec<u8> = s.raw.view_range(greeting.len(), end).to_vec()
+    s.raw.consume(end)
+    let .Some(made) = mlkem.encapsulate(public, s.random) else { return "sent a malformed key" }
+    s.random = []
+    wire.push_bytes(made.0)
+    if s.derive(public, made.0, made.1, false) { "" } else { "can't agree on keys" }
+}

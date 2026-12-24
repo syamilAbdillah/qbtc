@@ -1,0 +1,496 @@
+/// ML-DSA (FIPS 204), the post-quantum signature that replaces Bitcoin's ECDSA. Its security
+/// rests on lattice problems, which Shor's algorithm doesn't solve. Two parameter sets are
+/// implemented: ML-DSA-44 (old default, scheme 01) and ML-DSA-87 (CNSA 2.0's choice, scheme 03).
+/// Coefficients are always held reduced, in `0..Q`.
+namespace qbtc.mldsa
+
+pub const SEED_LEN: u64 = 32
+/// ML-DSA-44 public key and signature sizes.
+pub const PK_LEN: u64 = 1312
+pub const SIG_LEN: u64 = 2420
+/// ML-DSA-87 public key and signature sizes.
+pub const PK87_LEN: u64 = 2592
+pub const SIG87_LEN: u64 = 4627
+
+priv const Q: u32 = 8380417
+/// All ML-DSA sets drop 13 bits in Power2Round (t1 is the top 10 bits).
+priv const DROP: u32 = 13
+
+/// Everything that differs between parameter sets.
+@derive(Copy)
+priv struct Params {
+    k: u64
+    l: u64
+    tau: u64
+    beta: u32
+    gamma1: u32
+    gamma2: u32
+    omega: u64
+    /// Length of the challenge seed: lambda / 4.
+    ctilde_len: u64
+    /// Packed bytes per z polynomial: 32 * (bit length of 2*gamma1).
+    z_len: u64
+    z_bits: u64
+    /// Bits per HighBits coefficient.
+    w1_bits: u64
+    /// Range of HighBits: (Q - 1) / (2 * gamma2).
+    buckets: u32
+}
+
+/// ML-DSA-44: FIPS 204 Table 1 (NIST security category 2).
+priv const P44: Params = Params {
+    k: 4, l: 4, tau: 39, beta: 78, gamma1: 131072, gamma2: 95232, omega: 80,
+    ctilde_len: 32, z_len: 576, z_bits: 18, w1_bits: 6, buckets: 44,
+}
+
+/// ML-DSA-87: FIPS 204 Table 1 (NIST security category 5; CNSA 2.0).
+priv const P87: Params = Params {
+    k: 8, l: 7, tau: 60, beta: 120, gamma1: 524288, gamma2: 261888, omega: 75,
+    ctilde_len: 64, z_len: 640, z_bits: 20, w1_bits: 4, buckets: 16,
+}
+
+priv const ZETAS: [u32; 256] = make_zetas()
+
+priv fn mul(a: u32, b: u32) -> u32 { (a.to_u64() * b.to_u64() % Q.to_u64()).to_u32() }
+priv fn add(a: u32, b: u32) -> u32 { (a + b) % Q }
+priv fn sub(a: u32, b: u32) -> u32 { (a + Q - b) % Q }
+
+/// Distance from zero, reading `a` as a centred residue.
+priv fn norm(a: u32) -> u32 { if a > Q / 2 { Q - a } else { a } }
+
+/// Powers of the 512th root of unity 1753, in bit-reversed order. Same for every parameter set.
+priv fn make_zetas() -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let rev: u64 = 0
+        for b in 0..8 {
+            if (i >> b) & 1 == 1 { rev = rev | (1 << (7 - b)) }
+        }
+        let z: u32 = 1
+        for _ in 0..rev { z = mul(z, 1753) }
+        out[i] = z
+    }
+    out
+}
+
+// ---- Polynomial arithmetic ----
+
+priv fn ntt(mut w: [u32; 256]) {
+    let m: u64 = 0
+    let len: u64 = 128
+    while len >= 1 {
+        let start: u64 = 0
+        while start < 256 {
+            m += 1
+            let z = ZETAS[m]
+            for j in start..start + len {
+                let t = mul(z, w[j + len])
+                w[j + len] = sub(w[j], t)
+                w[j] = add(w[j], t)
+            }
+            start += 2 * len
+        }
+        len = len / 2
+    }
+}
+
+priv fn inv_ntt(mut w: [u32; 256]) {
+    let m: u64 = 256
+    let len: u64 = 1
+    while len < 256 {
+        let start: u64 = 0
+        while start < 256 {
+            m -= 1
+            let z = Q - ZETAS[m]
+            for j in start..start + len {
+                let t = w[j]
+                w[j] = add(t, w[j + len])
+                w[j + len] = mul(z, sub(t, w[j + len]))
+            }
+            start += 2 * len
+        }
+        len = len * 2
+    }
+    // 256^-1 mod Q
+    for j in 0..256 { w[j] = mul(w[j], 8347681) }
+}
+
+/// `invNTT(a * b)` for two polynomials already in the NTT domain.
+priv fn product(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 { out[i] = mul(a[i], b[i]) }
+    inv_ntt(mut out)
+    out
+}
+
+priv fn poly_add(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 { out[i] = add(a[i], b[i]) }
+    out
+}
+
+priv fn poly_sub(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 { out[i] = sub(a[i], b[i]) }
+    out
+}
+
+/// Row `r` of `A * v`, still in the NTT domain.
+priv fn row_times(a: Vec<[u32; 256]>, r: u64, v: Vec<[u32; 256]>, pm: Params) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for s in 0..pm.l {
+        for i in 0..256 { out[i] = add(out[i], mul(a[r * pm.l + s][i], v[s][i])) }
+    }
+    out
+}
+
+/// Whether every coefficient is closer to zero than `bound`.
+priv fn within(p: [u32; 256], bound: u32) -> bool {
+    let ok = true
+    for i in 0..256 {
+        if norm(p[i]) >= bound { ok = false }
+    }
+    ok
+}
+
+// ---- Rounding ----
+
+/// Splits `r` into high and low parts: `r = high * 2*GAMMA2 + low`, low centred mod Q.
+/// The last bucket wraps to zero, matching FIPS 204 Algorithm 35.
+priv fn decompose(r: u32, pm: Params) -> (u32, u32) {
+    let step: u32 = 2 * pm.gamma2
+    let low: u32 = r % step
+    let high: u32 = r / step
+    if low > pm.gamma2 {
+        // low - step is negative; the top bucket wraps to zero.
+        if high == pm.buckets - 1 { (0, sub(Q - (step - low), 1)) } else { (high + 1, Q - (step - low)) }
+    } else {
+        if high == pm.buckets { (0, sub(low, 1)) } else { (high, low) }
+    }
+}
+
+priv fn use_hint(hint: bool, r: u32, pm: Params) -> u32 {
+    let parts = decompose(r, pm)
+    if !hint { return parts.0 }
+    if parts.1 > 0 && parts.1 <= Q / 2 { (parts.0 + 1) % pm.buckets } else { (parts.0 + pm.buckets - 1) % pm.buckets }
+}
+
+// ---- Bit packing (little-endian) ----
+
+pub fn pack(mut out: Vec<u8>, p: [u32; 256], bits: u64) {
+    let acc: u64 = 0
+    let held: u64 = 0
+    for i in 0..256 {
+        acc = acc | (p[i].to_u64() << held)
+        held += bits
+        while held >= 8 {
+            out.push((acc & 255).to_u8())
+            acc = acc >> 8
+            held -= 8
+        }
+    }
+}
+
+pub fn unpack(src: [u8], bits: u64) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    let acc: u64 = 0
+    let held: u64 = 0
+    let at: u64 = 0
+    let mask: u64 = (1 << bits) - 1
+    for i in 0..256 {
+        while held < bits {
+            acc = acc | (src[at].to_u64() << held)
+            at += 1
+            held += 8
+        }
+        out[i] = (acc & mask).to_u32()
+        acc = acc >> bits
+        held -= bits
+    }
+    out
+}
+
+/// `top - p`, the encoding FIPS 204 uses for coefficients that may be negative.
+priv fn flip(p: [u32; 256], top: u32) -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 { out[i] = sub(top, p[i]) }
+    out
+}
+
+// ---- Hashing and sampling ----
+
+/// SHAKE256 over the parts, in order.
+pub fn shake(a: [u8], b: [u8], c: [u8], len: u64) -> Vec<u8> {
+    let h = std.crypto.Shake256.new()
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    let out: Vec<u8> = std.bytes.Bytes.zeroed(len).into_vec()
+    h.squeeze(mut out)
+    out
+}
+
+/// The public matrix `A`, expanded from `rho` straight into the NTT domain.
+priv fn expand_a(rho: [u8], pm: Params) -> Vec<[u32; 256]> {
+    let out: Vec<[u32; 256]> = []
+    for r in 0..pm.k {
+        for s in 0..pm.l {
+            let h = std.crypto.Shake128.new()
+            h.update(rho)
+            let idx: [u8; 2] = [s.to_u8(), r.to_u8()]
+            h.update(idx)
+            let p: [u32; 256] = [0; 256]
+            let n: u64 = 0
+            let block: [u8; 168] = [0; 168]
+            while n < 256 {
+                h.squeeze(mut block)
+                let at: u64 = 0
+                while at < 168 && n < 256 {
+                    let x: u32 = block[at].to_u32() | (block[at + 1].to_u32() << 8) | ((block[at + 2] & 127).to_u32() << 16)
+                    if x < Q {
+                        p[n] = x
+                        n += 1
+                    }
+                    at += 3
+                }
+            }
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// A secret polynomial with coefficients in `-2..=2` (eta = 2 for both parameter sets here).
+priv fn small_poly(seed: [u8], index: u64) -> [u32; 256] {
+    let h = std.crypto.Shake256.new()
+    h.update(seed)
+    let idx: [u8; 2] = [index.to_u8(), 0]
+    h.update(idx)
+    let p: [u32; 256] = [0; 256]
+    let n: u64 = 0
+    let one: [u8; 136] = [0; 136]
+    while n < 256 {
+        h.squeeze(mut one)
+        for i in 0..136 {
+            let lo: u32 = (one[i] & 15).to_u32()
+            let hi: u32 = (one[i] >> 4).to_u32()
+            if lo < 15 && n < 256 {
+                p[n] = sub(2, lo % 5)
+                n += 1
+            }
+            if hi < 15 && n < 256 {
+                p[n] = sub(2, hi % 5)
+                n += 1
+            }
+        }
+    }
+    p
+}
+
+/// The challenge: exactly `tau` coefficients of +1 or -1, the rest zero.
+priv fn challenge(ctilde: [u8], pm: Params) -> [u32; 256] {
+    let h = std.crypto.Shake256.new()
+    h.update(ctilde)
+    let signs: [u8; 8] = [0; 8]
+    h.squeeze(mut signs)
+    let c: [u32; 256] = [0; 256]
+    let one: [u8; 1] = [0; 1]
+    for i in 256 - pm.tau..256 {
+        h.squeeze(mut one)
+        while one[0].to_u64() > i { h.squeeze(mut one) }
+        let j: u64 = one[0].to_u64()
+        c[i] = c[j]
+        let bit: u64 = i + pm.tau - 256
+        c[j] = if (signs[bit / 8] >> (bit % 8).to_u8()) & 1 == 1 { Q - 1 } else { 1 }
+    }
+    c
+}
+
+// ---- Keys ----
+
+pub struct SecretKey {
+    priv pm: Params
+    priv rho: Vec<u8>
+    priv key: Vec<u8>
+    priv tr: Vec<u8>
+    priv s1: Vec<[u32; 256]>
+    priv s2: Vec<[u32; 256]>
+    priv t0: Vec<[u32; 256]>
+    pub public: Vec<u8>
+}
+
+/// ML-DSA-44, from a 32-byte seed.
+pub fn keygen(seed: [u8]) -> SecretKey requires seed.len == 32 { keygen_with(seed, P44) }
+
+/// ML-DSA-87, from a 32-byte seed.
+pub fn keygen87(seed: [u8]) -> SecretKey requires seed.len == 32 { keygen_with(seed, P87) }
+
+/// Derives the whole key pair from a 32-byte seed, so a wallet only stores the seed.
+priv fn keygen_with(seed: [u8], pm: Params) -> SecretKey {
+    let dims: [u8; 2] = [pm.k.to_u8(), pm.l.to_u8()]
+    let none: Vec<u8> = []
+    let h: Vec<u8> = shake(seed, dims, none, 128)
+    let a = expand_a(h[0..32], pm)
+    let s1: Vec<[u32; 256]> = []
+    let s2: Vec<[u32; 256]> = []
+    for i in 0..pm.l {
+        let p = small_poly(h[32..96], i)
+        ntt(mut p)
+        s1.push(p)
+    }
+    for i in 0..pm.k { s2.push(small_poly(h[32..96], pm.l + i)) }
+    let public: Vec<u8> = h[0..32].to_vec()
+    let t0: Vec<[u32; 256]> = []
+    for r in 0..pm.k {
+        let t = row_times(a, r, s1, pm)
+        inv_ntt(mut t)
+        t = poly_add(t, s2[r])
+        // Power2Round: publish the high 10 bits, keep the low 13 secret.
+        let high: [u32; 256] = [0; 256]
+        let low: [u32; 256] = [0; 256]
+        for i in 0..256 {
+            high[i] = (t[i] + 4095) >> DROP
+            low[i] = sub(t[i], high[i] << DROP)
+        }
+        pack(mut public, high, 10)
+        ntt(mut low)
+        t0.push(low)
+        ntt(mut s2[r])
+    }
+    let tr: Vec<u8> = shake(public, none, none, 64)
+    SecretKey { pm, rho: h[0..32].to_vec(), key: h[96..128].to_vec(), tr, s1, s2, t0, public }
+}
+
+// ---- Sign and verify ----
+
+/// The message representative, for the "pure" variant with an empty context string.
+priv fn representative(tr: [u8], msg: [u8]) -> Vec<u8> {
+    let prefix: [u8; 2] = [0, 0]
+    shake(tr, prefix, msg, 64)
+}
+
+/// Signs `msg`. Fresh random `rnd` hardens against fault attacks; all zeroes is the standard's
+/// deterministic variant. Works with whichever parameter set the key was generated for.
+pub fn sign(sk: SecretKey, msg: [u8], rnd: [u8]) -> Vec<u8> requires rnd.len == 32 {
+    let pm = sk.pm
+    let a = expand_a(sk.rho, pm)
+    let mu: Vec<u8> = representative(sk.tr, msg)
+    let mask_seed: Vec<u8> = shake(sk.key, rnd, mu, 64)
+    let none: Vec<u8> = []
+    let kappa: u64 = 0
+    loop {
+        let y: Vec<[u32; 256]> = []
+        let y_ntt: Vec<[u32; 256]> = []
+        for i in 0..pm.l {
+            let n: u64 = kappa + i
+            let idx: [u8; 2] = [(n & 255).to_u8(), (n >> 8).to_u8()]
+            let p = flip(unpack(shake(mask_seed, idx, none, pm.z_len), pm.z_bits), pm.gamma1)
+            y.push(p)
+            ntt(mut p)
+            y_ntt.push(p)
+        }
+        kappa += pm.l
+
+        let w: Vec<[u32; 256]> = []
+        let w1: Vec<u8> = []
+        for r in 0..pm.k {
+            let p = row_times(a, r, y_ntt, pm)
+            inv_ntt(mut p)
+            let high: [u32; 256] = [0; 256]
+            for i in 0..256 { high[i] = decompose(p[i], pm).0 }
+            pack(mut w1, high, pm.w1_bits)
+            w.push(p)
+        }
+        let out: Vec<u8> = shake(mu, w1, none, pm.ctilde_len)
+        let c = challenge(out, pm)
+        ntt(mut c)
+
+        // Rejection sampling: retry whenever z or the low bits could leak the key.
+        let ok = true
+        for i in 0..pm.l {
+            let z = poly_add(y[i], product(c, sk.s1[i]))
+            if !within(z, pm.gamma1 - pm.beta) { ok = false }
+            pack(mut out, flip(z, pm.gamma1), pm.z_bits)
+        }
+        let hints: Vec<u8> = []
+        let ends: Vec<u8> = []
+        for r in 0..pm.k {
+            if !ok { break }
+            let base = poly_sub(w[r], product(c, sk.s2[r]))
+            let ct0 = product(c, sk.t0[r])
+            if !within(ct0, pm.gamma2) { ok = false }
+            for i in 0..256 {
+                let parts = decompose(base[i], pm)
+                if norm(parts.1) >= pm.gamma2 - pm.beta { ok = false }
+                if decompose(add(base[i], ct0[i]), pm).0 != parts.0 { hints.push(i.to_u8()) }
+            }
+            if hints.len() > pm.omega { ok = false } else { ends.push(hints.len().to_u8()) }
+        }
+        if ok {
+            while hints.len() < pm.omega { hints.push(0) }
+            for b in hints { out.push(b) }
+            for b in ends { out.push(b) }
+            break out
+        }
+        continue()
+    }
+}
+
+/// Whether `sig` is a valid signature of `msg` under `public`. The public key's length picks the
+/// parameter set (1312 bytes = ML-DSA-44, 2592 = ML-DSA-87). Safe on hostile input.
+pub fn verify(public: [u8], msg: [u8], sig: [u8]) -> bool {
+    if public.len == PK_LEN && sig.len == SIG_LEN { return verify_with(public, msg, sig, P44) }
+    if public.len == PK87_LEN && sig.len == SIG87_LEN { return verify_with(public, msg, sig, P87) }
+    false
+}
+
+priv fn verify_with(public: [u8], msg: [u8], sig: [u8], pm: Params) -> bool {
+    let z: Vec<[u32; 256]> = []
+    for i in 0..pm.l {
+        let at: u64 = pm.ctilde_len + i * pm.z_len
+        let p = flip(unpack(sig[at..at + pm.z_len], pm.z_bits), pm.gamma1)
+        if !within(p, pm.gamma1 - pm.beta) { return false }
+        ntt(mut p)
+        z.push(p)
+    }
+
+    // Hints must be strictly increasing and zero-padded, or signatures would be malleable.
+    let hint_bytes: [u8] = sig[pm.ctilde_len + pm.l * pm.z_len..]
+    let hints: Vec<[bool; 256]> = []
+    let at: u64 = 0
+    for r in 0..pm.k {
+        let end: u64 = hint_bytes[pm.omega + r].to_u64()
+        if end < at || end > pm.omega { return false }
+        let row: [bool; 256] = [false; 256]
+        let first: u64 = at
+        while at < end {
+            if at > first && hint_bytes[at] <= hint_bytes[at - 1] { return false }
+            row[hint_bytes[at].to_u64()] = true
+            at += 1
+        }
+        hints.push(row)
+    }
+    while at < pm.omega {
+        if hint_bytes[at] != 0 { return false }
+        at += 1
+    }
+
+    let none: Vec<u8> = []
+    let a = expand_a(public[0..32], pm)
+    let mu: Vec<u8> = representative(shake(public, none, none, 64), msg)
+    let c = challenge(sig[0..pm.ctilde_len], pm)
+    ntt(mut c)
+    let w1: Vec<u8> = []
+    for r in 0..pm.k {
+        let t1 = unpack(public[32 + r * 320..32 + (r + 1) * 320], 10)
+        for i in 0..256 { t1[i] = t1[i] << DROP }
+        ntt(mut t1)
+        let w = row_times(a, r, z, pm)
+        for i in 0..256 { w[i] = sub(w[i], mul(c[i], t1[i])) }
+        inv_ntt(mut w)
+        let high: [u32; 256] = [0; 256]
+        for i in 0..256 { high[i] = use_hint(hints[r][i], w[i], pm) }
+        pack(mut w1, high, pm.w1_bits)
+    }
+    std.crypto.ct_eq(shake(mu, w1, none, pm.ctilde_len), sig[0..pm.ctilde_len])
+}

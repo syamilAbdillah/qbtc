@@ -1,0 +1,233 @@
+/// Who to talk to: the address book that finds peers by itself, and the gate that keeps one machine
+/// from taking every connection. No sockets here, only decisions. IPv4 only.
+namespace qbtc
+
+@derive(Copy, Eq, Hash)
+pub struct Addr { pub ip: u32, pub port: u16 }
+
+pub fn Addr.text(a: Addr) -> str { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(a.ip), a.port).text() }
+
+/// How far an address reaches. A peer may only tell us about addresses at least as far-reaching as its
+/// own, so nobody on the internet can point us at our own machine or home network.
+@derive(Copy, Eq)
+pub enum Reach { Nowhere, Machine, Private, Public }
+
+priv fn Reach.rank(r: Reach) -> u64 {
+    match r {
+        .Nowhere => 0,
+        .Machine => 1,
+        .Private => 2,
+        .Public => 3,
+    }
+}
+
+pub fn reach_of(ip: u32) -> Reach {
+    let a: u32 = ip >> 24
+    let b: u32 = (ip >> 16) & 255
+    if a == 127 { return .Machine }
+    if a == 0 || a >= 224 { return .Nowhere }
+    if a == 10 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b < 128) {
+        return .Private
+    }
+    .Public
+}
+
+/// Whether `teller` may speak about `ip`, and equally whether we'd tell `teller` about it.
+priv fn may_share(teller: u32, ip: u32) -> bool {
+    let r: u64 = reach_of(ip).rank()
+    r > 0 && r >= reach_of(teller).rank()
+}
+
+// ---- The gate ----
+
+pub const MAX_LINKS: u64 = 64
+/// The rest stays free for connections we make ourselves, which an attacker can't choose for us.
+priv const MAX_INBOUND: u64 = 48
+priv const MAX_PER_IP: u64 = 4
+priv const BAN_SECONDS: u64 = 600
+priv const MAX_BANS: u64 = 1000
+
+@derive(Copy)
+priv struct Ban { ip: u32, until: u64 }
+
+pub struct Gate { priv bans: Vec<Ban> }
+
+pub fn Gate.new() -> Gate { Gate { bans: [] } }
+
+pub fn Gate.is_banned(g: Gate, ip: u32, mono: u64) -> bool {
+    for b in g.bans { if b.ip == ip && mono < b.until { return true } }
+    false
+}
+
+/// Turns an address away for a while after it broke the rules. This machine itself is never banned.
+pub fn Gate.ban(mut g: Gate, ip: u32, mono: u64) {
+    if reach_of(ip) == Reach.Machine { return }
+    g.bans.retain { b => b.ip != ip && mono < b.until }
+    if g.bans.len() >= MAX_BANS { g.bans = g.bans[1..].to_vec() }
+    g.bans.push(Ban { ip, until: mono + BAN_SECONDS })
+}
+
+/// Whether to take a connection from `ip`, given the addresses already connected to us.
+pub fn Gate.admits(g: Gate, ip: u32, inbound: Vec<u32>, mono: u64) -> bool {
+    if inbound.len() >= MAX_INBOUND || g.is_banned(ip, mono) { return false }
+    if reach_of(ip) == Reach.Machine { return true }
+    let same: u64 = 0
+    for other in inbound { if other == ip { same += 1 } }
+    same < MAX_PER_IP
+}
+
+// ---- The address book ----
+
+/// Connections a node tries to have made itself.
+pub const OUTBOUND: u64 = 8
+priv const MAX_KNOWN: u64 = 1000
+/// Addresses with one IP, and unproven addresses learned from one IP.
+priv const MAX_PORTS: u64 = 8
+priv const MAX_TOLD: u64 = 100
+
+@derive(Copy)
+priv struct Known {
+    addr: Addr
+    /// Who told us; 0 for our own disk or eyes.
+    source: u32
+    /// A qbtc node has answered here at some point.
+    proven: bool
+    /// A node there has been in touch while this one was running. Only such addresses are passed on.
+    met: bool
+    fails: u64
+    next: u64
+}
+
+pub struct Book {
+    priv known: Vec<Known>
+    /// Addresses that turned out to be this node.
+    priv own: Vec<Addr>
+    priv random: u64
+    /// Grows when the proven addresses change.
+    pub version: u64
+}
+
+pub fn Book.new(seed: u64) -> Book { Book { known: [], own: [], random: seed, version: 0 } }
+
+priv fn Book.at(b: Book, addr: Addr) -> Option<u64> {
+    for n in 0..b.known.len() { if b.known[n].addr == addr { return .Some(n) } }
+    .None
+}
+
+/// A plain generator: it only spreads our choices, and protects nothing.
+priv fn Book.roll(mut b: Book, below: u64) -> u64 {
+    b.random = b.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (b.random >> 33) % below
+}
+
+/// Notes an address that peer `source` (0: our own disk) claims has a node. True when it's new.
+pub fn Book.hear(mut b: Book, addr: Addr, source: u32) -> bool {
+    if addr.port < 1024 || reach_of(addr.ip) == Reach.Nowhere { return false }
+    if source != 0 && !may_share(source, addr.ip) { return false }
+    if b.own.contains(addr) || b.at(addr) is .Some(_) || b.known.len() >= MAX_KNOWN { return false }
+    let ports: u64 = 0
+    let told: u64 = 0
+    for k in b.known {
+        if k.addr.ip == addr.ip { ports += 1 }
+        if k.source == source && !k.proven { told += 1 }
+    }
+    if ports >= MAX_PORTS && reach_of(addr.ip) != Reach.Machine { return false }
+    if source != 0 && told >= MAX_TOLD { return false }
+    b.known.push(Known { addr, source, proven: false, met: false, fails: 0, next: 0 })
+    true
+}
+
+/// A node that called us says it listens at `addr`.
+pub fn Book.greet(mut b: Book, addr: Addr) {
+    let _ = b.hear(addr, addr.ip)
+    if b.at(addr) is .Some(n) { b.known[n].met = true }
+}
+
+/// We dialled `addr` and a node said a proper hello.
+pub fn Book.meet(mut b: Book, addr: Addr) {
+    let _ = b.hear(addr, 0)
+    let .Some(n) = b.at(addr) else { return }
+    if !b.known[n].proven { b.version += 1 }
+    b.known[n].proven = true
+    b.known[n].met = true
+    b.known[n].fails = 0
+}
+
+/// Restores an address that was proven before a restart.
+pub fn Book.restore(mut b: Book, addr: Addr) {
+    if b.hear(addr, 0) { b.known[b.known.len() - 1].proven = true }
+}
+
+/// `addr` is ourselves: never dial it or pass it on.
+pub fn Book.is_me(mut b: Book, addr: Addr) {
+    b.known.retain { k => k.addr != addr }
+    if b.own.len() < 100 && !b.own.contains(addr) { b.own.push(addr) }
+}
+
+/// Nobody answered. Waits longer each time and finally forgets the address.
+pub fn Book.miss(mut b: Book, addr: Addr, mono: u64) {
+    let .Some(n) = b.at(addr) else { return }
+    b.known[n].fails += 1
+    b.known[n].met = false
+    b.known[n].next = mono + std.num.min(30u64 << b.known[n].fails, 3600)
+    if b.known[n].fails >= (if b.known[n].proven { 10 } else { 3 }) {
+        if b.known[n].proven { b.version += 1 }
+        b.known.retain { k => k.addr != addr }
+    }
+}
+
+/// Not again before `next`.
+pub fn Book.rest(mut b: Book, addr: Addr, next: u64) {
+    if b.at(addr) is .Some(n) { b.known[n].next = next }
+}
+
+/// Networks someone else would have to own to surround us. Private ones don't count as separate.
+priv fn group(ip: u32) -> u32 { ip >> 16 }
+
+/// An address worth dialling now, none of `linked`. Public ones must be in a network none of our
+/// `outbound` connections is in, so that one landlord can't own all our neighbours.
+pub fn Book.pick(mut b: Book, linked: Vec<Addr>, outbound: Vec<Addr>, gate: Gate, mono: u64) -> Option<Addr> {
+    let proven: Vec<Addr> = []
+    let heard: Vec<Addr> = []
+    for k in b.known {
+        if k.next > mono || linked.contains(k.addr) || gate.is_banned(k.addr.ip, mono) { continue() }
+        let crowded = false
+        if reach_of(k.addr.ip) == Reach.Public {
+            for o in outbound { if group(o.ip) == group(k.addr.ip) { crowded = true } }
+        }
+        if crowded { continue() }
+        if k.proven { proven.push(k.addr) } else { heard.push(k.addr) }
+    }
+    if proven.is_empty() && heard.is_empty() { return .None }
+    // Half the time something new, so lies in the book can't keep us from proven nodes, nor the reverse.
+    let old: bool = heard.is_empty() || (!proven.is_empty() && b.roll(2) == 0)
+    if old { .Some(proven[b.roll(proven.len())]) } else { .Some(heard[b.roll(heard.len())]) }
+}
+
+/// Up to `limit` addresses to tell a peer at `ip` about, in random order.
+pub fn Book.tell(mut b: Book, ip: u32, limit: u64) -> Vec<Addr> {
+    let out: Vec<Addr> = [k.addr for k in b.known if k.met && may_share(ip, k.addr.ip)]
+    for n in 0..std.num.min(limit, out.len()) {
+        let m: u64 = n + b.roll(out.len() - n)
+        let t = out[n]
+        out[n] = out[m]
+        out[m] = t
+    }
+    out.truncate(limit)
+    out
+}
+
+/// The proven addresses, one per line.
+pub fn Book.save_text(b: Book) -> str {
+    let out = ""
+    for k in b.known { if k.proven { out = "$out${k.addr.text()}\n" } }
+    out
+}
+
+pub fn parse_addr(s: str) -> Option<Addr> {
+    let a: std.sys.SocketAddr = std.sys.SocketAddr.parse(s) catch { std.Malformed { .. } => return .None }
+    match a {
+        .V4 { ip, port } => .Some(Addr { ip: ip.bits(), port }),
+        .V6 { .. } => .None,
+    }
+}

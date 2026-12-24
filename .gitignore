@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/qbtc
+
+# Node directories: never publish a wallet.
+wallet.key
+wallet.dat
+blocks.dat
+mempool.dat
+peers.dat
+node.lock

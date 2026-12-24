@@ -1,0 +1,775 @@
+/// The peer-to-peer protocol, with no sockets in it: bytes come in through `Hub.receive` and wait to
+/// go out in each peer's `outbox`. Nothing here is signed: blocks and transactions prove themselves, and
+/// every one is checked as if a stranger sent it. `secure.blood` encrypts what travels between nodes.
+///
+/// Headers come first. They're small and each costs its maker real hashing, so a chain is judged by them
+/// alone, and its blocks are only fetched and stored once its headers show more work than ours. Cheap
+/// blocks piled onto an old, easy part of the chain never get that far.
+///
+/// Frame: "QBT3", kind (1 byte), payload length (u32), payload. All numbers little-endian.
+namespace qbtc
+
+priv const FRAME_MAGIC: u32 = 0x33544251
+priv const FRAME_HEAD: u64 = 9
+priv const PROTOCOL: u32 = 2
+
+/// Protocol version, genesis hash, the sender's random tag, its height, the port it listens on (0: none).
+priv const MSG_HELLO: u8 = 1
+/// Hashes from the sender's branch, newest first: "what do you have after these?"
+priv const MSG_LOCATE: u8 = 2
+/// Headers in order, each building on the one before: the answer to a locate, or a new tip.
+priv const MSG_HEADERS: u8 = 3
+/// Hashes on offer.
+priv const MSG_HAVE_TXS: u8 = 4
+/// Hashes wanted.
+priv const MSG_GET_BLOCKS: u8 = 5
+priv const MSG_GET_TXS: u8 = 6
+priv const MSG_BLOCK: u8 = 7
+priv const MSG_TX: u8 = 8
+/// "Which transactions are waiting?"
+priv const MSG_POOL: u8 = 9
+priv const MSG_PING: u8 = 10
+priv const MSG_PONG: u8 = 11
+/// "Which other nodes do you know?", and up to `MAX_ADDRS` of them, 6 bytes each.
+priv const MSG_GET_ADDRS: u8 = 12
+priv const MSG_ADDRS: u8 = 13
+
+priv const HELLO_BYTES: u64 = 86
+priv const HEADER_BYTES: u64 = 148
+priv const MAX_ADDRS: u64 = 100
+
+/// Most hashes or headers in one message.
+priv const MAX_HASHES: u64 = 500
+/// Largest transaction passed on.
+priv const MAX_TX_BYTES: u64 = 400000
+/// Waiting transactions a node takes from the network.
+priv const MAX_POOL: u64 = 2000
+/// Requests a peer may leave unanswered on our side.
+priv const MAX_WANTED: u64 = 4000
+/// Outgoing data is only produced below this mark, so a slow reader can't fill our memory.
+priv const OUTBOX_MARK: u64 = 1000000
+/// Small answers and news still pile up past the mark. Whoever lets this much wait isn't reading.
+priv const MAX_OUTBOX: u64 = OUTBOX_MARK + MAX_BLOCK_BYTES + 1000000
+/// Headers held for one peer while their blocks aren't here; all peers together get twice that.
+priv const MAX_AHEAD: u64 = 50000
+/// Blocks asked of one peer at a time.
+priv const MAX_INFLIGHT: u64 = 128
+/// Units per byte a transaction from the network must pay, so filling our memory costs money.
+priv const MIN_RATE: u64 = 1
+/// Announcements in a row that connect to nothing before a peer counts as useless.
+priv const MAX_ORPHANS: u64 = 100
+
+priv const HELLO_SECONDS: u64 = 10
+priv const PING_SECONDS: u64 = 30
+priv const SILENT_SECONDS: u64 = 90
+priv const STALL_SECONDS: u64 = 60
+/// After this long without a block from one peer, another may fetch the same ones.
+priv const TAKEOVER_SECONDS: u64 = 5
+priv const ADDRS_SECONDS: u64 = 10
+priv const ASK_SECONDS: u64 = 30
+
+@derive(Copy)
+priv struct Wanted { hash: [u8; 64], is_tx: bool }
+
+/// A header whose block we don't have yet, with the total work of the chain up to it.
+priv struct Ahead { header: Header, hash: [u8; 64], work: uint.U256 }
+
+pub struct Peer {
+    pub id: u64
+    pub label: str
+    /// Where it listens, as far as we know; port 0 if it doesn't.
+    pub addr: Addr
+    /// We dialled it, rather than the other way round.
+    pub outbound: bool
+    priv tag: [u8; 8]
+    priv inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    /// Its hello has been checked.
+    pub ready: bool
+    /// What it asked for and hasn't been sent yet.
+    priv wanted: std.VecDeque<Wanted>
+    /// Blocks we asked it for.
+    priv inflight: Set<BlockId>
+    /// Its chain beyond our blocks: headers that build on our node `base`, checked but not stored.
+    priv ahead: Vec<Ahead>
+    priv base: u64
+    /// How many of `ahead` have become blocks of ours.
+    priv done: u64
+    /// Set after a full message of headers: there may be more after this one.
+    priv more_after: Option<[u8; 64]>
+    /// We've sent a locate that isn't answered.
+    priv locating: bool
+    priv orphans: u64
+    /// Its blocks are in, and we've asked for its waiting transactions.
+    priv synced: bool
+    priv heard: u64
+    priv pinged: u64
+    /// When something we asked for last arrived, or was first asked for.
+    priv progress: u64
+    /// We asked it for addresses, and when; and when it last asked us.
+    priv asking: bool
+    priv asked: u64
+    priv told: Option<u64>
+    /// Why to hang up; empty while all is well.
+    pub fault: str
+    /// The fault is one no honest node makes.
+    pub offence: bool
+}
+
+/// One node and everyone it talks to.
+pub struct Hub {
+    pub chain: Chain
+    pub peers: Vec<Peer>
+    pub book: Book
+    /// Where we listen.
+    pub listen: Addr
+    /// Whether to ask peers for more addresses.
+    pub seeking: bool
+    /// Random, to notice a connection to ourselves.
+    priv tag: [u8; 8]
+    /// Transactions turned down since the tip last moved, so we don't fetch them again.
+    priv refused: Set<BlockId>
+    priv announced: [u8; 64]
+    /// Grows whenever the blocks or the waiting transactions change.
+    pub version: u64
+    pub log: Vec<str>
+    /// Unix time, for the consensus rules.
+    priv unix: u64
+    /// Seconds on a clock that never jumps, for timeouts.
+    priv mono: u64
+    /// Most headers in one message. Everyone uses `MAX_HASHES`; tests shrink it.
+    priv batch: u64
+    /// `MAX_AHEAD`, which tests shrink too.
+    priv max_ahead: u64
+}
+
+pub fn Hub.new(move chain: Chain, tag: [u8; 8], unix: u64, mono: u64) -> Hub {
+    let announced = chain.tip_hash()
+    Hub { chain, peers: [], book: Book.new(0), listen: Addr { ip: 0, port: 0 }, seeking: false, tag, refused: Set.new(), announced, version: 0, log: [], unix, mono, batch: MAX_HASHES, max_ahead: MAX_AHEAD }
+}
+
+priv fn short(hash: [u8]) -> str { std.enc.hex_str(hash[0..8]) }
+
+/// Hangs up on peer `n` for something that can happen to honest nodes.
+priv fn Hub.give_up(mut hub: Hub, n: u64, why: str) { hub.peers[n].fault = why.clone() }
+
+/// Hangs up on peer `n` for breaking a rule; the server also turns its address away for a while.
+priv fn Hub.blame(mut hub: Hub, n: u64, why: str) {
+    hub.peers[n].fault = why.clone()
+    hub.peers[n].offence = true
+}
+
+// ---- Sending ----
+
+priv fn Peer.send(mut p: Peer, kind: u8, payload: [u8]) {
+    p.outbox.push_u32_le(FRAME_MAGIC)
+    p.outbox.push_byte(kind)
+    p.outbox.push_u32_le(payload.len().to_u32())
+    p.outbox.push_bytes(payload)
+}
+
+priv fn Peer.send_hashes(mut p: Peer, kind: u8, hashes: Vec<[u8; 64]>) {
+    let out = std.bytes.Bytes.with_capacity(hashes.len() * 64)
+    for h in hashes { out.push_bytes(h) }
+    p.send(kind, out)
+}
+
+/// Adds a connection and greets it. `addr` is what we dialled, or where the caller came from.
+pub fn Hub.join(mut hub: Hub, id: u64, label: str, addr: Addr, outbound: bool) {
+    let p = Peer {
+        id, label: label.clone(), addr, outbound, tag: [0; 8], inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), ready: false,
+        wanted: std.VecDeque.new(), inflight: Set.new(), ahead: [], base: 0, done: 0, more_after: .None, locating: false, orphans: 0, synced: false,
+        heard: hub.mono, pinged: hub.mono, progress: hub.mono, asking: false, asked: hub.mono, told: .None, fault: "", offence: false,
+    }
+    let hello = std.bytes.Bytes.new()
+    hello.push_u32_le(PROTOCOL)
+    hello.push_bytes(hub.chain.nodes[0].hash)
+    hello.push_bytes(hub.tag)
+    hello.push_u64_le(hub.chain.height())
+    // Listening on this machine only is no use to anyone elsewhere.
+    let local: bool = reach_of(hub.listen.ip) == Reach.Machine && reach_of(addr.ip) != Reach.Machine
+    hello.push_u16_le(if local { 0 } else { hub.listen.port })
+    p.send(MSG_HELLO, hello)
+    hub.peers.push(move p)
+}
+
+pub fn Hub.find(hub: Hub, id: u64) -> Option<u64> {
+    for n in 0..hub.peers.len() { if hub.peers[n].id == id { return .Some(n) } }
+    .None
+}
+
+pub fn Hub.leave(mut hub: Hub, id: u64) {
+    hub.peers.retain { p => p.id != id }
+}
+
+/// Whether a node that listens at `addr` is connected, whoever dialled.
+pub fn Hub.is_linked(hub: Hub, addr: Addr) -> bool {
+    for p in hub.peers { if p.addr == addr && p.fault.is_empty() { return true } }
+    false
+}
+
+/// Offers something new to every peer that finished its hello, except `source`.
+priv fn Hub.offer(mut hub: Hub, kind: u8, payload: [u8], source: u64) {
+    for n in 0..hub.peers.len() {
+        if hub.peers[n].ready && hub.peers[n].id != source { hub.peers[n].send(kind, payload) }
+    }
+}
+
+/// Answers queued requests while the outbox has room.
+pub fn Hub.fill(mut hub: Hub, n: u64) {
+    if hub.peers[n].wanted.len() == 0 { return }
+    let waiting: Map<BlockId, u64> = Map.new()
+    for k in 0..hub.chain.pool.len() { waiting.insert(BlockId { hash: hub.chain.pool[k].id() }, k) }
+    while hub.peers[n].outbox.len() < OUTBOX_MARK {
+        let .Some(w) = hub.peers[n].wanted.pop_front() else { return }
+        if w.is_tx {
+            // It may have been mined since; then the block carries it.
+            if waiting.lookup(BlockId { hash: w.hash }) is .Some(k) {
+                let raw = hub.chain.pool[k].encode()
+                hub.peers[n].send(MSG_TX, raw)
+            }
+        } else if hub.chain.by_hash.lookup(BlockId { hash: w.hash }) is .Some(at) {
+            let raw = hub.chain.nodes[at].block.encode()
+            hub.peers[n].send(MSG_BLOCK, raw)
+        }
+    }
+}
+
+// ---- Finding common ground ----
+
+/// Hashes from block `at` back to genesis: ten in a row, then ever larger steps, so a few dozen are
+/// enough to find where two chains part.
+priv fn Chain.locator(c: Chain, at: u64) -> Vec<[u8; 64]> {
+    let out: Vec<[u8; 64]> = []
+    let here: u64 = at
+    let step: u64 = 1
+    while c.nodes[here].height > 0 {
+        out.push(c.nodes[here].hash)
+        if out.len() >= 10 { step = step * 2 }
+        here = c.ancestor(here, std.num.min(step, c.nodes[here].height))
+    }
+    out.push(c.nodes[0].hash)
+    out
+}
+
+/// Up to `limit` active headers after the first locator entry that's on our active chain.
+priv fn Chain.after(c: Chain, locator: Vec<[u8; 64]>, limit: u64) -> std.bytes.Bytes {
+    let from: u64 = 0
+    for hash in locator {
+        if c.by_hash.lookup(BlockId { hash }) is .Some(at) {
+            let height: u64 = c.nodes[at].height
+            if height < c.active.len() && c.active[height] == at {
+                from = height
+                break
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let end: u64 = std.num.min(from + 1 + limit, c.active.len())
+    for h in from + 1..end { out.push_bytes(c.nodes[c.active[h]].block.header.encode()) }
+    out
+}
+
+/// Asks for the headers that follow `hash`, which is a block of ours or the last header `n` sent.
+priv fn Hub.locate(mut hub: Hub, n: u64, hash: [u8; 64]) {
+    let list: Vec<[u8; 64]> = []
+    let from: u64 = match hub.chain.by_hash.lookup(BlockId { hash }) {
+        .Some(at) => at,
+        .None => {
+            list.push(hash)
+            hub.peers[n].base
+        }
+    }
+    for h in hub.chain.locator(from) { list.push(h) }
+    hub.peers[n].locating = true
+    hub.peers[n].progress = hub.mono
+    hub.peers[n].send_hashes(MSG_LOCATE, list)
+}
+
+/// Whether another peer was asked for this block and is still delivering.
+priv fn Hub.is_coming(hub: Hub, n: u64, key: BlockId) -> bool {
+    for m in 0..hub.peers.len() {
+        if m != n && hub.peers[m].fault.is_empty() && hub.mono - hub.peers[m].progress < TAKEOVER_SECONDS && hub.peers[m].inflight.contains(key) { return true }
+    }
+    false
+}
+
+/// Asks peer `n` for the next blocks of its chain, oldest first and without gaps, so that each arrives
+/// after its parent.
+priv fn Hub.fetch(mut hub: Hub, n: u64) {
+    if hub.peers[n].inflight.len() * 2 > MAX_INFLIGHT { return }
+    let wanted: Vec<[u8; 64]> = []
+    let idle: bool = hub.peers[n].inflight.len() == 0
+    for k in hub.peers[n].done..hub.peers[n].ahead.len() {
+        if hub.peers[n].inflight.len() >= MAX_INFLIGHT { break }
+        let hash = hub.peers[n].ahead[k].hash
+        let key = BlockId { hash }
+        if hub.chain.has(hash) || hub.peers[n].inflight.contains(key) { continue() }
+        if hub.is_coming(n, key) { break }
+        let _ = hub.peers[n].inflight.insert(key)
+        wanted.push(hash)
+    }
+    if wanted.is_empty() { return }
+    if idle { hub.peers[n].progress = hub.mono }
+    hub.peers[n].send_hashes(MSG_GET_BLOCKS, wanted)
+}
+
+/// The next step with peer `n`: fetch blocks if its chain beats ours, ask for more headers if there
+/// are any, or finish.
+priv fn Hub.advance(mut hub: Hub, n: u64) {
+    while hub.peers[n].done < hub.peers[n].ahead.len() && hub.chain.has(hub.peers[n].ahead[hub.peers[n].done].hash) {
+        hub.peers[n].done += 1
+    }
+    let len: u64 = hub.peers[n].ahead.len()
+    if hub.peers[n].done < len {
+        if hub.peers[n].ahead[len - 1].work.gt(hub.chain.work()) {
+            hub.fetch(n)
+            return
+        }
+        if hub.peers[n].inflight.len() > 0 || hub.peers[n].locating { return }
+        // Not enough work so far. Unless more follows, its blocks are of no use to us.
+        if hub.peers[n].more_after is .None || len >= hub.max_ahead {
+            hub.forget_ahead(n)
+            hub.peers[n].more_after = .None
+        }
+    } else {
+        hub.forget_ahead(n)
+    }
+    if hub.peers[n].inflight.len() > 0 || hub.peers[n].locating { return }
+    if hub.peers[n].more_after is .Some(hash) {
+        hub.peers[n].more_after = .None
+        hub.locate(n, hash)
+    } else if !hub.peers[n].synced {
+        // Only now can we judge its transactions: their coins are in blocks we've just fetched.
+        hub.peers[n].synced = true
+        hub.peers[n].send(MSG_POOL, "")
+    }
+}
+
+priv fn Hub.forget_ahead(mut hub: Hub, n: u64) {
+    hub.peers[n].ahead = []
+    hub.peers[n].done = 0
+}
+
+/// The last headers before position `kept` of what peer `n` has ahead of us.
+priv fn Hub.recent_before(hub: Hub, n: u64, kept: u64) -> Vec<Header> {
+    let from: u64 = if kept > RECENT { kept - RECENT } else { 0 }
+    let out: Vec<Header> = if from == 0 { hub.chain.recent(hub.peers[n].base) } else { [] }
+    for k in from..kept { out.push(hub.peers[n].ahead[k].header) }
+    if out.len() > RECENT { out[out.len() - RECENT..].to_vec() } else { out }
+}
+
+/// Checks headers from peer `n` and adds them to what it has ahead of us.
+priv fn Hub.on_headers(mut hub: Hub, n: u64, headers: Vec<Header>) {
+    let hashes: Vec<[u8; 64]> = [h.hash() for h in headers]
+    let len: u64 = headers.len()
+    for k in 1..len {
+        if headers[k].prev != hashes[k - 1] {
+            hub.blame(n, "sent headers that don't link up")
+            return
+        }
+    }
+    let first: u64 = 0
+    while first < len && hub.chain.by_hash.lookup(BlockId { hash: hashes[first] }) is .Some(at) {
+        if hub.chain.nodes[at].bad {
+            hub.blame(n, "builds on an invalid block")
+            return
+        }
+        first += 1
+    }
+    if first < len {
+        // Where the first new one belongs: among the headers this peer sent before, or on a block of ours.
+        let prev = headers[first].prev
+        let kept: Option<u64> = .None
+        for k in 0..hub.peers[n].ahead.len() { if hub.peers[n].ahead[k].hash == prev { kept = .Some(k + 1) } }
+        if kept is .None {
+            if hub.chain.by_hash.lookup(BlockId { hash: prev }) is .Some(at) {
+                if hub.chain.nodes[at].bad {
+                    hub.blame(n, "builds on an invalid block")
+                    return
+                }
+                if at != hub.peers[n].base { hub.forget_ahead(n) }
+                hub.peers[n].base = at
+                kept = .Some(0)
+            }
+        }
+        let .Some(place) = kept else {
+            // News from further ahead than one block. Unless the answer is on its way, ask what's between.
+            if hub.peers[n].locating && len == 1 { return }
+            hub.peers[n].orphans += 1
+            if hub.peers[n].orphans > MAX_ORPHANS { hub.give_up(n, "sends headers that connect to nothing") } else { hub.locate(n, hub.chain.tip_hash()) }
+            return
+        }
+        if !hub.extend(n, place, headers, hashes, first) { return }
+    }
+    hub.peers[n].locating = false
+    hub.peers[n].orphans = 0
+    if len >= hub.batch { hub.peers[n].more_after = .Some(hashes[len - 1]) }
+    let held: u64 = hub.peers[n].ahead.len()
+    if held >= hub.max_ahead { hub.peers[n].more_after = .Some(hub.peers[n].ahead[held - 1].hash) }
+    let total: u64 = 0
+    for p in hub.peers { total += p.ahead.len() }
+    if total > 2 * hub.max_ahead {
+        let most: u64 = n
+        for m in 0..hub.peers.len() { if hub.peers[m].ahead.len() > hub.peers[most].ahead.len() { most = m } }
+        hub.forget_ahead(most)
+        hub.give_up(most, "has more headers than we have room for")
+        if most == n { return }
+    }
+    hub.advance(n)
+}
+
+/// Appends the headers from `first` on after position `place`, replacing what differs. False if one
+/// breaks a rule.
+priv fn Hub.extend(mut hub: Hub, n: u64, place: u64, headers: Vec<Header>, hashes: Vec<[u8; 64]>, first: u64) -> bool {
+    let kept: u64 = place
+    let k: u64 = first
+    while k < headers.len() && kept < hub.peers[n].ahead.len() && hub.peers[n].ahead[kept].hash == hashes[k] {
+        kept += 1
+        k += 1
+    }
+    if k == headers.len() { return true }
+    hub.peers[n].ahead.truncate(kept)
+    hub.peers[n].done = std.num.min(hub.peers[n].done, kept)
+    let base: u64 = hub.peers[n].base
+    let work = if kept > 0 { hub.peers[n].ahead[kept - 1].work } else { hub.chain.nodes[base].work }
+    let recent = hub.recent_before(n, kept)
+    for i in k..headers.len() {
+        // At the limit the rest is dropped, and asked for again once these blocks are in.
+        if kept >= hub.max_ahead { break }
+        let checked: Result<uint.U256, Invalid> = try check_header(headers[i], recent, hub.chain.nodes[base].height + kept, hub.unix)
+        match checked {
+            .Ok(added) => { work = work.wrapping_add(added) }
+            .Err(e) => {
+                // Clocks differ between honest nodes; everything else is plain arithmetic.
+                if headers[i].time > hub.unix + 7200 { hub.give_up(n, "sent an invalid header: ${e.why}") } else { hub.blame(n, "sent an invalid header: ${e.why}") }
+                return false
+            }
+        }
+        hub.peers[n].ahead.push(Ahead { header: headers[i], hash: hashes[i], work })
+        kept += 1
+        recent.push(headers[i])
+        if recent.len() > RECENT { recent = recent[1..].to_vec() }
+    }
+    true
+}
+
+// ---- Receiving ----
+
+/// The most a message may carry. A block, the one big thing, only counts when we asked for it.
+priv fn Peer.limit(p: Peer, kind: u8) -> u64 {
+    if kind == MSG_BLOCK { if p.inflight.len() > 0 { MAX_BLOCK_BYTES } else { 0 } }
+    else if kind == MSG_TX { MAX_TX_BYTES }
+    else if kind == MSG_HELLO { HELLO_BYTES }
+    else if kind == MSG_HEADERS { MAX_HASHES * HEADER_BYTES }
+    else if kind == MSG_ADDRS { MAX_ADDRS * 6 }
+    else if kind >= MSG_LOCATE && kind <= MSG_GET_TXS { MAX_HASHES * 64 }
+    else { 0 }
+}
+
+/// Takes bytes from peer `id` in whatever pieces the network delivers. After a broken rule the peer's
+/// `fault` is set and the rest is ignored.
+pub fn Hub.receive(mut hub: Hub, id: u64, data: [u8]) {
+    let .Some(n) = hub.find(id) else { return }
+    hub.peers[n].inbox.push_bytes(data)
+    hub.peers[n].heard = hub.mono
+    let used: u64 = 0
+    while hub.peers[n].fault.is_empty() {
+        let r = std.bytes.Reader.new(hub.peers[n].inbox.view_range(used, hub.peers[n].inbox.len()))
+        let .Some(magic) = r.u32_le() else { break }
+        if magic != FRAME_MAGIC {
+            hub.blame(n, "doesn't speak qbtc")
+            break
+        }
+        let .Some(kind) = r.u8() else { break }
+        let .Some(size) = r.u32_le() else { break }
+        let len: u64 = size.to_u64()
+        // Judged before the payload arrives, so nobody can make us buffer more than one block.
+        if len > hub.peers[n].limit(kind) {
+            hub.blame(n, if kind == MSG_BLOCK && hub.peers[n].inflight.len() == 0 { "sent a block nobody asked for" } else { "sent an oversized message" })
+            break
+        }
+        let .Some(body) = r.take(len) else { break }
+        let payload: Vec<u8> = body.to_vec()
+        used += FRAME_HEAD + len
+        hub.handle(n, kind, payload)
+        if hub.peers[n].outbox.len() > MAX_OUTBOX { hub.give_up(n, "doesn't read our answers") }
+    }
+    hub.peers[n].inbox.consume(used)
+    hub.fill(n)
+}
+
+priv fn read_hashes(d: [u8]) -> Option<Vec<[u8; 64]>> {
+    if d.len() % 64 != 0 { return .None }
+    let out: Vec<[u8; 64]> = []
+    for i in 0..d.len() / 64 { out.push(to64(d[i * 64..(i + 1) * 64])) }
+    .Some(out)
+}
+
+priv fn read_headers(d: [u8]) -> Option<Vec<Header>> {
+    if d.len() % HEADER_BYTES != 0 { return .None }
+    let r = std.bytes.Reader.new(d)
+    let out: Vec<Header> = []
+    for _ in 0..d.len() / HEADER_BYTES { out.push(read_header(mut r)?) }
+    .Some(out)
+}
+
+priv fn Hub.handle(mut hub: Hub, n: u64, kind: u8, payload: Vec<u8>) {
+    if !hub.peers[n].ready {
+        if kind != MSG_HELLO { hub.blame(n, "skipped the hello") } else { hub.on_hello(n, payload) }
+        return
+    }
+    if kind == MSG_BLOCK {
+        hub.on_block(n, payload)
+    } else if kind == MSG_TX {
+        hub.on_tx(n, payload)
+    } else if kind == MSG_HEADERS {
+        let .Some(headers) = read_headers(payload) else {
+            hub.blame(n, "sent malformed headers")
+            return
+        }
+        hub.on_headers(n, headers)
+    } else if kind == MSG_GET_ADDRS {
+        // Rarely, so that nobody can read the whole book by asking often.
+        let due: bool = match hub.peers[n].told {
+            .Some(last) => hub.mono - last >= ADDRS_SECONDS,
+            .None => true,
+        }
+        if !due { return }
+        hub.peers[n].told = .Some(hub.mono)
+        let out = std.bytes.Bytes.new()
+        for a in hub.book.tell(hub.peers[n].addr.ip, MAX_ADDRS) {
+            if a == hub.peers[n].addr { continue() }
+            out.push_u32_le(a.ip)
+            out.push_u16_le(a.port)
+        }
+        hub.peers[n].send(MSG_ADDRS, out)
+    } else if kind == MSG_ADDRS {
+        hub.on_addrs(n, payload)
+    } else if kind >= MSG_LOCATE && kind <= MSG_GET_TXS {
+        let .Some(hashes) = read_hashes(payload) else {
+            hub.blame(n, "sent a malformed list")
+            return
+        }
+        hub.on_hashes(n, kind, hashes)
+    } else if kind == MSG_POOL {
+        let ids: Vec<[u8; 64]> = []
+        for t in hub.chain.pending() {
+            ids.push(t.id())
+            if ids.len() == MAX_HASHES { hub.peers[n].send_hashes(MSG_HAVE_TXS, std.mem.take(mut ids)) }
+        }
+        if ids.len() > 0 { hub.peers[n].send_hashes(MSG_HAVE_TXS, ids) }
+    } else if kind == MSG_PING {
+        hub.peers[n].send(MSG_PONG, "")
+    } else if kind != MSG_PONG {
+        hub.blame(n, "sent an unknown message")
+    }
+}
+
+priv fn Hub.on_hello(mut hub: Hub, n: u64, payload: Vec<u8>) {
+    if payload.len() != HELLO_BYTES {
+        hub.blame(n, "sent a malformed hello")
+        return
+    }
+    if payload[0].to_u32() != PROTOCOL || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
+        hub.give_up(n, "speaks another protocol version")
+        return
+    }
+    if to64(payload[4..68]) != hub.chain.nodes[0].hash {
+        hub.give_up(n, "is on another chain")
+        return
+    }
+    for i in 0..8 { hub.peers[n].tag[i] = payload[68 + i] }
+    if hub.peers[n].tag == hub.tag {
+        if hub.peers[n].outbound { hub.book.is_me(hub.peers[n].addr) }
+        hub.give_up(n, "is this very node")
+        return
+    }
+    let r = std.bytes.Reader.new(payload[76..HELLO_BYTES])
+    let height: u64 = r.u64_le() ?? 0
+    let port: u16 = r.u16_le() ?? 0
+    if !hub.peers[n].outbound { hub.peers[n].addr.port = port }
+    if hub.is_double(n) { return }
+    hub.peers[n].ready = true
+    hub.log.push("peer ${hub.peers[n].label} connected at height $height")
+    let addr = hub.peers[n].addr
+    // A caller only claims its port; dialling it is what proves it.
+    if hub.peers[n].outbound { hub.book.meet(addr) } else if port > 0 { hub.book.greet(addr) }
+    if hub.peers[n].outbound && hub.seeking { hub.ask_addrs(n) }
+    hub.locate(n, hub.chain.tip_hash())
+}
+
+priv fn tag_number(tag: [u8; 8]) -> u64 {
+    let r = std.bytes.Reader.new(tag)
+    r.u64_le() ?? 0
+}
+
+/// Two nodes that dial each other at once end up with two connections. Both keep the one made by the
+/// node with the larger tag. True when that isn't connection `n`.
+priv fn Hub.is_double(mut hub: Hub, n: u64) -> bool {
+    for m in 0..hub.peers.len() {
+        let twin: bool = m != n && hub.peers[m].ready && hub.peers[m].fault.is_empty() && hub.peers[m].tag == hub.peers[n].tag && hub.peers[m].addr.ip == hub.peers[n].addr.ip
+        if !twin { continue() }
+        let out: bool = hub.peers[n].outbound
+        if out == hub.peers[m].outbound {
+            // Only the side that dialled twice hangs up one.
+            if !out { continue() }
+            hub.give_up(n, "is already connected")
+            return true
+        }
+        if out == (tag_number(hub.tag) > tag_number(hub.peers[n].tag)) {
+            hub.give_up(m, "is already connected")
+        } else {
+            hub.give_up(n, "is already connected")
+            return true
+        }
+    }
+    false
+}
+
+pub fn Hub.ask_addrs(mut hub: Hub, n: u64) {
+    hub.peers[n].asking = true
+    hub.peers[n].asked = hub.mono
+    hub.peers[n].send(MSG_GET_ADDRS, "")
+}
+
+priv fn Hub.on_addrs(mut hub: Hub, n: u64, payload: Vec<u8>) {
+    if !hub.peers[n].asking || payload.len() % 6 != 0 {
+        hub.blame(n, "sent addresses nobody asked for")
+        return
+    }
+    hub.peers[n].asking = false
+    let r = std.bytes.Reader.new(payload)
+    while r.u32_le() is .Some(ip) {
+        let port: u16 = r.u16_le() ?? 0
+        let _ = hub.book.hear(Addr { ip, port }, hub.peers[n].addr.ip)
+    }
+}
+
+priv fn Hub.on_hashes(mut hub: Hub, n: u64, kind: u8, hashes: Vec<[u8; 64]>) {
+    if kind == MSG_LOCATE {
+        let list = hub.chain.after(hashes, hub.batch)
+        hub.peers[n].send(MSG_HEADERS, list)
+    } else if kind == MSG_GET_BLOCKS || kind == MSG_GET_TXS {
+        if hub.peers[n].wanted.len() + hashes.len() > MAX_WANTED {
+            hub.blame(n, "asks for too much at once")
+            return
+        }
+        for hash in hashes { hub.peers[n].wanted.push_back(Wanted { hash, is_tx: kind == MSG_GET_TXS }) }
+    } else {
+        let held: Set<BlockId> = Set.new()
+        for t in hub.chain.pending() { let _ = held.insert(BlockId { hash: t.id() }) }
+        let missing: Vec<[u8; 64]> = []
+        for hash in hashes {
+            let key = BlockId { hash }
+            if !held.contains(key) && !hub.refused.contains(key) { missing.push(hash) }
+        }
+        if missing.len() > 0 && hub.chain.pool.len() < MAX_POOL { hub.peers[n].send_hashes(MSG_GET_TXS, missing) }
+    }
+}
+
+priv fn Hub.on_block(mut hub: Hub, n: u64, payload: Vec<u8>) {
+    let .Some(b) = Block.decode(payload) else {
+        hub.blame(n, "sent an unreadable block")
+        return
+    }
+    let hash = b.header.hash()
+    if !hub.peers[n].inflight.remove(BlockId { hash }) {
+        hub.blame(n, "sent a block nobody asked for")
+        return
+    }
+    hub.peers[n].progress = hub.mono
+    if !hub.chain.has(b.header.prev) {
+        hub.give_up(n, "sent blocks out of order")
+        return
+    }
+    let outcome: Result<Accepted, Invalid> = try hub.chain.accept(move b, hub.unix)
+    match outcome {
+        .Ok(a) => {
+            if a != Accepted.Known {
+                hub.version += 1
+                hub.log.push("block ${short(hash)} from ${hub.peers[n].label} ${describe(a)}, height ${hub.chain.height()}")
+            }
+        }
+        .Err(e) => {
+            hub.blame(n, "sent an invalid block: ${e.why}")
+            return
+        }
+    }
+    hub.advance(n)
+}
+
+priv fn Hub.on_tx(mut hub: Hub, n: u64, payload: Vec<u8>) {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(t) = read_tx(mut r) else {
+        hub.blame(n, "sent an unreadable transaction")
+        return
+    }
+    if !r.is_empty() {
+        hub.blame(n, "sent an unreadable transaction")
+        return
+    }
+    if hub.chain.pool.len() >= MAX_POOL { return }
+    if hub.add_tx(move t, hub.peers[n].id) is .Some(why) {
+        // Being late or losing a race is normal; a signature is never wrong by accident.
+        if why == "bad signature" { hub.blame(n, "sent a forged transaction") }
+    }
+}
+
+// ---- For the node itself ----
+
+/// Takes a transaction from peer `source` (0: from our own disk) and passes it on. Answers why not.
+pub fn Hub.add_tx(mut hub: Hub, move t: Tx, source: u64) -> Option<str> {
+    let hash = t.id()
+    for held in hub.chain.pending() { if held.id() == hash { return .None } }
+    let outcome: Result<(), Invalid> = try hub.chain.submit_paying(move t, if source == 0 { 0 } else { MIN_RATE })
+    if outcome is .Err(e) {
+        if hub.refused.len() > 10000 { hub.refused.clear() }
+        let _ = hub.refused.insert(BlockId { hash })
+        return .Some(e.why.clone())
+    }
+    hub.version += 1
+    hub.log.push("transaction ${short(hash)} is waiting for a miner")
+    hub.offer(MSG_HAVE_TXS, hash, source)
+    .None
+}
+
+/// Takes a block we mined or found on disk. `tick` announces it.
+pub fn Hub.add_block(mut hub: Hub, move b: Block) -> Accepted fails { Invalid } {
+    let a = hub.chain.accept(move b, hub.unix)?
+    if a != Accepted.Known { hub.version += 1 }
+    a
+}
+
+/// Moves the clocks, announces a new tip, keeps connections alive and gives up on dead ones.
+pub fn Hub.tick(mut hub: Hub, unix: u64, mono: u64) {
+    hub.unix = unix
+    hub.mono = mono
+    let tip = hub.chain.tip_hash()
+    if tip != hub.announced {
+        // Once per round, so catching up on a thousand blocks isn't a thousand announcements.
+        hub.announced = tip
+        hub.refused.clear()
+        hub.offer(MSG_HEADERS, hub.chain.nodes[hub.chain.tip()].block.header.encode(), 0)
+    }
+    for n in 0..hub.peers.len() {
+        if !hub.peers[n].fault.is_empty() { continue() }
+        let quiet: u64 = mono - hub.peers[n].heard
+        if !hub.peers[n].ready && quiet >= HELLO_SECONDS {
+            hub.give_up(n, "never said hello")
+        } else if quiet >= SILENT_SECONDS {
+            hub.give_up(n, "went silent")
+        } else if hub.peers[n].outbox.len() > MAX_OUTBOX {
+            hub.give_up(n, "doesn't read our answers")
+        } else if (hub.peers[n].inflight.len() > 0 || hub.peers[n].locating) && mono - hub.peers[n].progress >= STALL_SECONDS {
+            hub.give_up(n, "doesn't deliver what it offered")
+        } else if hub.peers[n].ready && mono - hub.peers[n].pinged >= PING_SECONDS {
+            hub.peers[n].pinged = mono
+            hub.peers[n].send(MSG_PING, "")
+        }
+        if hub.peers[n].ready && hub.peers[n].outbound && hub.seeking && mono - hub.peers[n].asked >= ASK_SECONDS { hub.ask_addrs(n) }
+        // Nothing on its way but headers waiting: another peer had these blocks, and may have failed.
+        if hub.peers[n].ahead.len() > 0 && hub.peers[n].inflight.len() == 0 { hub.advance(n) }
+        hub.fill(n)
+    }
+}

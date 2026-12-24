@@ -1,0 +1,565 @@
+/// `qbtc DIR COMMAND`: one node per directory, holding its blocks, waiting transactions and wallet.
+namespace qbtc
+
+priv const USAGE: str = """
+usage: qbtc DIR COMMAND
+
+  init                 create a wallet
+  address [44]         show the wallet's reusable ML-DSA-87 address (or the ML-DSA-44 one)
+  fresh                issue a new one-time WOTS+ address (give each payer a fresh one)
+  balance              spendable and still-locked coins
+  send ADDRESS AMOUNT  sign a payment and queue it
+  mine [N]             mine N blocks (default 1), each reward to a fresh WOTS+ key
+  serve [IP:]PORT [--mine] [--fixed] [PEER...]
+                       stay up and trade blocks and transactions with peers over encrypted TCP,
+                       finding more peers through the first; --fixed keeps to the ones given.
+                       Every other command keeps working on DIR meanwhile
+  sync OTHER_DIR       fetch blocks and transactions from another node's directory
+  chain [N]            show the last N blocks (default 10)
+  bench                measure signing, verifying and hashing
+"""
+
+priv const ZERO64: [u8; 64] = [0; 64]
+/// "QBW2" in ASCII.
+priv const WALLET_MAGIC: [u8; 4] = [81, 66, 87, 50]
+
+// ---- Addresses ----
+
+/// `qb1` + scheme (1 byte) + 64-byte owner hash + four checksum bytes (141 hex characters), so a
+/// typo can't burn money and the wallet knows which signature algorithm an address expects.
+pub fn address_of(scheme: u8, owner: [u8; 64]) -> str {
+    let raw: [u8; 65] = [0; 65]
+    raw[0] = scheme
+    for i in 0..64 { raw[1 + i] = owner[i] }
+    let sum = hash512("qbtc/address", raw, "")
+    "qb1${std.enc.hex_str(raw)}${std.enc.hex_str(sum[0..4])}"
+}
+
+pub fn parse_address(s: str) -> (u8, [u8; 64]) fails { Invalid } {
+    let bad: str = "not a qbtc address"
+    if !s.starts_with("qb1") || s.len() != 141 { fail Invalid { why: bad } }
+    let raw: Vec<u8> = std.enc.hex_decode_vec(s[3..]) catch { std.Malformed { .. } => fail Invalid { why: bad } }
+    if raw.len() != 69 { fail Invalid { why: bad } }
+    let scheme = raw[0]
+    if !scheme_known(scheme) { fail Invalid { why: "address names an unknown signature scheme" } }
+    let owner = to64(raw[1..65])
+    if address_of(scheme, owner) != s { fail Invalid { why: "address checksum doesn't match" } }
+    (scheme, owner)
+}
+
+/// `1.5` to 150000000. Never goes through floating point.
+pub fn parse_amount(s: str) -> u64 fails { Invalid } {
+    let bad: str = "amount must look like 1.5, with at most 8 decimals"
+    let parts: Vec<str> = s.split(".")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 8 { fail Invalid { why: bad } }
+    let digits: str = parts[0].clone()
+    let decimals: str = if parts.len() == 2 { parts[1].clone() } else { "0" }
+    if decimals.is_empty() || decimals.len() > 8 { fail Invalid { why: bad } }
+    digits.push(decimals)
+    for _ in decimals.len()..8 { digits.push("0") }
+    for b in std.bytes.of_str(digits) { if b < '0' || b > '9' { fail Invalid { why: bad } } }
+    std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => fail Invalid { why: bad } }
+}
+
+pub fn show_amount(v: u64) -> str {
+    let frac: str = "${v % COIN}"
+    let pad: str = ""
+    for _ in frac.len()..8 { pad.push("0") }
+    "${v / COIN}.$pad$frac"
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+// ---- Files ----
+
+/// Length-prefixed records. A record cut short by a crash ends the list.
+priv fn read_records(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Vec<u8>> = []
+    if !std.sys.Fs.exists(path)? { return out }
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    let r = std.bytes.Reader.new(raw)
+    loop {
+        let .Some(n) = r.u32_le() else { break }
+        let .Some(d) = r.take(n.to_u64()) else { break }
+        out.push(d.to_vec())
+        continue()
+    }
+    out
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, d: [u8]) {
+    out.push_u32_le(d.len().to_u32())
+    out.push_bytes(d)
+}
+
+/// Loads a node. Every block is fully checked again: the file gets no more trust than the network.
+priv fn load(dir: str) -> Chain needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Invalid } {
+    let c = Chain.new()
+    for raw in read_records(std.path.join(dir, "blocks.dat"))? {
+        let .Some(b) = Block.decode(raw) else { fail Invalid { why: "blocks.dat is corrupt" } }
+        let _ = c.accept(move b, now())?
+    }
+    load_pool(mut c, dir)?
+    c
+}
+
+/// Offers another directory's waiting transactions to `c` and counts those it took.
+priv fn load_pool(mut c: Chain, dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let taken: u64 = 0
+    for raw in read_records(std.path.join(dir, "mempool.dat"))? {
+        let r = std.bytes.Reader.new(raw)
+        if read_tx(mut r) is .Some(t) {
+            if (try c.submit(t.clone())) is .Ok(_) { taken += 1 }
+        }
+    }
+    taken
+}
+
+priv fn save(c: Chain, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blocks = std.bytes.Bytes.new()
+    for n in 1..c.nodes.len() {
+        if !c.nodes[n].bad { push_record(mut blocks, c.nodes[n].block.encode()) }
+    }
+    std.sys.Fs.write_atomic(std.path.join(dir, "blocks.dat"), blocks)?
+    let pool = std.bytes.Bytes.new()
+    for t in c.pool { push_record(mut pool, t.encode()) }
+    std.sys.Fs.write_atomic(std.path.join(dir, "mempool.dat"), pool)?
+}
+
+/// Never replaces an existing wallet, and shuts out other users before the seed is written.
+priv fn create_key(path: str, seed: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)? // 0600
+    std.sys.Fs.write_all(fd, seed)?
+}
+
+// ---- Wallet ----
+
+/// One derived one-time WOTS+ key. `state` 0 means it has never signed; 1 means it signed the
+/// transaction whose digest is in `msg` and must never sign another.
+priv struct KeyEntry { index: u64, owner: [u8; 64], state: u8, msg: [u8; 64] }
+
+/// The wallet: a 32-byte master seed, the reusable ML-DSA-87 identity (and the older ML-DSA-44 one,
+/// so scheme 01 addresses stay spendable), the one-time keys handed out so far, and signed
+/// transactions waiting to reach the node after a crash.
+priv struct Wallet {
+    seed: Vec<u8>
+    identity: mldsa.SecretKey
+    legacy: mldsa.SecretKey
+    next: u64
+    entries: Vec<KeyEntry>
+    pending: Vec<Vec<u8>>
+}
+
+priv fn u64_le(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8 { out[i] = ((n >> (8 * i)) & 255).to_u8() }
+    out
+}
+
+/// The two seeds (SK.seed, PK.seed) of WOTS+ key number `index`.
+priv fn wots_seeds(seed: [u8], index: u64) -> ([u8; 32], [u8; 32]) {
+    let n = u64_le(index)
+    (hash256("qbtc/wallet/wots/sk", seed, n), hash256("qbtc/wallet/wots/seed", seed, n))
+}
+
+/// The default reusable identity: ML-DSA-87 (scheme 03), CNSA 2.0's signature algorithm.
+priv fn identity_of(seed: [u8]) -> mldsa.SecretKey { mldsa.keygen87(hash256("qbtc/wallet/mldsa87", seed, "")) }
+
+/// The older ML-DSA-44 identity (scheme 01); kept so payments to scheme 01 addresses stay spendable.
+priv fn legacy_of(seed: [u8]) -> mldsa.SecretKey { mldsa.keygen(hash256("qbtc/wallet/mldsa44", seed, "")) }
+
+priv fn encode_wallet(w: Wallet) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(WALLET_MAGIC)
+    out.push_u64_le(w.next)
+    out.push_u32_le(w.entries.len().to_u32())
+    for e in w.entries {
+        out.push_u64_le(e.index)
+        out.push_bytes(e.owner)
+        out.push_byte(e.state)
+        out.push_bytes(e.msg)
+    }
+    out.push_u32_le(w.pending.len().to_u32())
+    for p in w.pending {
+        out.push_u32_le(p.len().to_u32())
+        out.push_bytes(p)
+    }
+    out
+}
+
+priv fn decode_state(raw: [u8]) -> Option<(u64, Vec<KeyEntry>, Vec<Vec<u8>>)> {
+    let r = std.bytes.Reader.new(raw)
+    let magic = r.take(4)?
+    for i in 0..4 { if magic[i] != WALLET_MAGIC[i] { return .None } }
+    let next = r.u64_le()?
+    let count: u64 = r.u32_le()?.to_u64()
+    if count > r.remaining() / 137 { return .None }
+    let entries: Vec<KeyEntry> = []
+    for _ in 0..count {
+        let index = r.u64_le()?
+        let owner = to64(r.take(64)?)
+        let state = r.u8()?
+        let msg = to64(r.take(64)?)
+        entries.push(KeyEntry { index, owner, state, msg })
+    }
+    let npend: u64 = r.u32_le()?.to_u64()
+    let pending: Vec<Vec<u8>> = []
+    for _ in 0..npend {
+        let len: u64 = r.u32_le()?.to_u64()
+        if len > r.remaining() { return .None }
+        pending.push(r.take(len)?.to_vec())
+    }
+    if !r.is_empty() { return .None }
+    .Some((next, entries, pending))
+}
+
+priv fn load_wallet(dir: str) -> Wallet needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let path: str = std.path.join(dir, "wallet.key")
+    if !std.sys.Fs.exists(path)? { fail Invalid { why: "no wallet here, run init first" } }
+    let seed: Vec<u8> = std.sys.Fs.read(path)?
+    if seed.len() != 32 { fail Invalid { why: "wallet.key is corrupt" } }
+    let identity = identity_of(seed)
+    let legacy = legacy_of(seed)
+    let state_path: str = std.path.join(dir, "wallet.dat")
+    if !std.sys.Fs.exists(state_path)? {
+        return Wallet { seed, identity, legacy, next: 0, entries: [], pending: [] }
+    }
+    let raw: Vec<u8> = std.sys.Fs.read(state_path)?
+    let .Some((next, entries, pending)) = decode_state(raw) else { fail Invalid { why: "wallet.dat is corrupt" } }
+    Wallet { seed, identity, legacy, next, entries, pending }
+}
+
+priv fn save_wallet(w: Wallet, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(dir, "wallet.dat"), encode_wallet(w))?
+}
+
+/// Reserves the next one-time key. The caller persists the wallet before showing its address.
+priv fn allocate(mut w: Wallet) -> u64 {
+    let index = w.next
+    let (sk, pk) = wots_seeds(w.seed, index)
+    let public = wots.public_key(sk, pk)
+    w.entries.push(KeyEntry { index, owner: owner_of(SCHEME_WOTS, public), state: 0, msg: ZERO64 })
+    w.next += 1
+    index
+}
+
+priv fn find_key(w: Wallet, owner: [u8; 64]) -> Option<u64> {
+    for k in 0..w.entries.len() {
+        if w.entries[k].owner == owner { return .Some(k) }
+    }
+    .None
+}
+
+/// Re-offers transactions signed before a crash. One the node now refuses is dropped: its
+/// one-time keys stay marked as signed, because those signatures already exist.
+priv fn settle(mut c: Chain, w: Wallet) -> u64 {
+    let dropped: u64 = 0
+    for raw in w.pending {
+        let r = std.bytes.Reader.new(raw)
+        if read_tx(mut r) is .Some(t) {
+            let outcome = try c.submit(move t)
+            if outcome is .Err(_) { dropped += 1 }
+        }
+    }
+    dropped
+}
+
+/// Signs input `n` of `t` with the wallet key that owns its coin, marking one-time keys as signed.
+priv fn sign_input(mut t: Tx, c: Chain, mut w: Wallet, n: u64, rnd: [u8]) fails { Invalid } requires rnd.len == 32 {
+    let msg = t.sighash()
+    let scheme = t.inputs[n].scheme
+    let .Some(owner) = c.coin_owner(t.inputs[n].prev) else { fail Invalid { why: "the coin being spent doesn't exist" } }
+    if scheme == SCHEME_MLDSA87 {
+        if owner_of(SCHEME_MLDSA87, w.identity.public) != owner { fail Invalid { why: "this coin belongs to another ML-DSA-87 key" } }
+        let sig = mldsa.sign(w.identity, msg, rnd)
+        t.sign_input(n, SCHEME_MLDSA87, w.identity.public, sig)
+    } else if scheme == SCHEME_MLDSA {
+        if owner_of(SCHEME_MLDSA, w.legacy.public) != owner { fail Invalid { why: "this coin belongs to another ML-DSA-44 key" } }
+        let sig = mldsa.sign(w.legacy, msg, rnd)
+        t.sign_input(n, SCHEME_MLDSA, w.legacy.public, sig)
+    } else if scheme == SCHEME_WOTS {
+        let .Some(k) = find_key(w, owner) else { fail Invalid { why: "no wallet key owns this coin" } }
+        if w.entries[k].state != 0 { fail Invalid { why: "one-time key already signed a message; refusing to sign another" } }
+        let (sk, pk) = wots_seeds(w.seed, w.entries[k].index)
+        let public = wots.public_key(sk, pk)
+        let sig = wots.sign(sk, pk, wots_digest(msg))
+        w.entries[k].state = 1
+        w.entries[k].msg = msg
+        t.sign_input(n, SCHEME_WOTS, public, sig)
+    } else {
+        fail Invalid { why: "unknown signature scheme" }
+    }
+}
+
+// ---- Commands ----
+
+priv fn describe(a: Accepted) -> str {
+    match a {
+        .Known => "already known",
+        .Extended => "extends our chain",
+        .Side => "kept on a side branch",
+        .Reorg { dropped } => "REORG: this branch has more work, $dropped of our blocks were undone",
+    }
+}
+
+priv fn random32() -> Vec<u8> needs { std.sys.Random } fails { Invalid } {
+    std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Invalid { why: "the system gave no random bytes" } }
+}
+
+priv fn count_arg(args: Vec<str>, default: u64) -> u64 fails { Invalid } {
+    if args.len() < 3 { return default }
+    std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => fail Invalid { why: "expected a number" } }
+}
+
+priv fn cmd_init(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Invalid } {
+    let path: str = std.path.join(dir, "wallet.key")
+    if std.sys.Fs.exists(path)? { fail Invalid { why: "this directory already has a wallet" } }
+    create_key(path, random32()?)?
+    let w = load_wallet(dir)?
+    save_wallet(w, dir)?
+    say(address_of(SCHEME_MLDSA87, owner_of(SCHEME_MLDSA87, w.identity.public)))?
+}
+
+priv fn cmd_address(dir: str, legacy: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let w = load_wallet(dir)?
+    if legacy {
+        say(address_of(SCHEME_MLDSA, owner_of(SCHEME_MLDSA, w.legacy.public)))?
+    } else {
+        say(address_of(SCHEME_MLDSA87, owner_of(SCHEME_MLDSA87, w.identity.public)))?
+    }
+}
+
+/// Issues one fresh one-time WOTS+ address. Paying it twice is a user error; spending it twice is
+/// impossible because the wallet refuses to sign a second message with the same key.
+priv fn cmd_fresh(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let w = load_wallet(dir)?
+    let _ = allocate(mut w)
+    let at: u64 = w.entries.len() - 1
+    save_wallet(w, dir)?
+    say(address_of(SCHEME_WOTS, w.entries[at].owner))?
+    say("one-time WOTS+ address: give it to one payer, and pay it once")?
+}
+
+priv fn cmd_balance(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let c = load(dir)?
+    let w = load_wallet(dir)?
+    let ready: u64 = 0
+    let locked: u64 = 0
+    let a = c.balance(owner_of(SCHEME_MLDSA87, w.identity.public))
+    ready += a.0
+    locked += a.1
+    let l = c.balance(owner_of(SCHEME_MLDSA, w.legacy.public))
+    ready += l.0
+    locked += l.1
+    for e in w.entries {
+        if e.state == 0 {
+            let b = c.balance(e.owner)
+            ready += b.0
+            locked += b.1
+        }
+    }
+    say("spendable ${show_amount(ready)}, locked ${show_amount(locked)}")?
+}
+
+priv fn cmd_mine(dir: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let c = load(dir)?
+    let w = load_wallet(dir)?
+    let _ = settle(mut c, w)
+    let first: u64 = w.entries.len()
+    for _ in 0..count { let _ = allocate(mut w) }
+    // The reward keys are on disk before any block pays to them.
+    save_wallet(w, dir)?
+    for k in 0..count {
+        let owner = w.entries[first + k].owner
+        let b = c.template(owner, now())
+        mine(mut b)
+        let line: str = "block ${c.height() + 1}  ${std.enc.hex_str(b.header.hash())}  ${b.txs.len()} tx  nonce ${b.header.nonce}  reward to ${std.enc.hex_str(owner[0..4])}..."
+        let _ = c.accept(move b, now())?
+        say(line)?
+    }
+    save(c, dir)?
+    w.pending = []
+    save_wallet(w, dir)?
+}
+
+priv fn cmd_send(dir: str, to: str, amount: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random
+} fails { std.sys.IoError, Invalid } {
+    let parsed = parse_address(to)?
+    let to_owner = parsed.1
+    let c = load(dir)?
+    let w = load_wallet(dir)?
+    let _ = settle(mut c, w)
+    let accounts: Vec<Account> = [
+        Account { owner: owner_of(SCHEME_MLDSA87, w.identity.public), scheme: SCHEME_MLDSA87 },
+        Account { owner: owner_of(SCHEME_MLDSA, w.legacy.public), scheme: SCHEME_MLDSA },
+    ]
+    for e in w.entries {
+        if e.state == 0 { accounts.push(Account { owner: e.owner, scheme: SCHEME_WOTS }) }
+    }
+    let _ = allocate(mut w)
+    let change: [u8; 64] = w.entries[w.entries.len() - 1].owner
+    let t = c.payment(accounts, to_owner, change, parse_amount(amount)?, 1)?
+    let rnd = random32()?
+    for n in 0..t.inputs.len() { sign_input(mut t, c, mut w, n, rnd)? }
+    let id = t.id()
+    let size = t.encode().len()
+    w.pending.push(t.encode().into_vec())
+    // The signed transaction and the spent keys reach the disk together, before the node hears of it.
+    save_wallet(w, dir)?
+    c.submit(move t)?
+    save(c, dir)?
+    w.pending = []
+    save_wallet(w, dir)?
+    say("queued ${std.enc.hex_str(id)}, $size bytes; mine a block to confirm it")?
+}
+
+priv fn cmd_sync(dir: str, other: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let c = load(dir)?
+    for raw in read_records(std.path.join(other, "blocks.dat"))? {
+        let .Some(b) = Block.decode(raw) else { fail Invalid { why: "the other node sent garbage" } }
+        let hash = b.header.hash()
+        if c.has(hash) { continue() }
+        let verdict: str = try { describe(c.accept(move b, now())?) } catch { Invalid { why } => "REFUSED: $why" }
+        say("${std.enc.hex_str(hash[0..8])}  $verdict")?
+    }
+    let taken: u64 = load_pool(mut c, other)?
+    say("height ${c.height()}, tip ${std.enc.hex_str(c.tip_hash())}, $taken new waiting transactions")?
+    save(c, dir)?
+}
+
+priv fn cmd_chain(dir: str, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let c = load(dir)?
+    let len: u64 = c.height() + 1
+    for h in (if len > count { len - count } else { 0 })..len {
+        let b = c.block_at(h)
+        let work: str = if target_of(b.header.bits) is .Some(t) { "${work_of(t).low_u64()}" } else { "?" }
+        say("$h  ${std.enc.hex_str(b.header.hash())}  ${b.txs.len()} tx  ~$work hashes")?
+    }
+    say("supply ${show_amount(c.supply())}, waiting ${c.pending().len()}")?
+}
+
+priv fn cmd_bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let zero: [u8; 32] = [0; 32]
+    let sk = mldsa.keygen87(zero)
+    let sigs: Vec<Vec<u8>> = []
+    let t0 = std.time.wall_ns()
+    for i in 0..200 { sigs.push(mldsa.sign(sk, "$i", zero)) }
+    let t1 = std.time.wall_ns()
+    let good: u64 = 0
+    for i in 0..200 { if mldsa.verify(sk.public, "$i", sigs[i]) { good += 1 } }
+    let t2 = std.time.wall_ns()
+    let msg = std.crypto.sha256("bench")
+    let wpublic = wots.public_key(zero, zero)
+    let wsig = wots.sign(zero, zero, msg)
+    let t3 = std.time.wall_ns()
+    let wok = wots.verify(wpublic, msg, wsig)
+    let t4 = std.time.wall_ns()
+    let h = Chain.new().block_at(0).header
+    for _ in 0..1000000 { h.nonce = h.hash()[0].to_u64() + h.nonce + 1 }
+    let t5 = std.time.wall_ns()
+    say("mldsa87 sign ${(t1 - t0) / 200000} us, verify ${(t2 - t1) / 200000} us ($good/200 valid)")?
+    say("wots+   sign ${(t3 - t2) / 1000} us, verify ${(t4 - t3) / 1000} us ($wok)")?
+    say("mine    ${1000000000000 / (t5 - t4)} kH/s on one thread (nonce ${h.nonce % 10})")?
+}
+
+/// Runs while holding the node's lock, turning failures into an exit code. Reads share the lock;
+/// writers take it exclusively, so two commands can never spend the same one-time key.
+priv fn dispatch(dir: str, cmd: str, args: Vec<str>, count: u64) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random
+} {
+    let code: u8 = try {
+        if cmd == "init" {
+            cmd_init(dir)?
+        } else if cmd == "address" {
+            cmd_address(dir, args.len() >= 3 && args[2] == "44")?
+        } else if cmd == "fresh" {
+            cmd_fresh(dir)?
+        } else if cmd == "balance" {
+            cmd_balance(dir)?
+        } else if cmd == "mine" {
+            cmd_mine(dir, count)?
+        } else if cmd == "send" && args.len() == 4 {
+            cmd_send(dir, args[2], args[3])?
+        } else if cmd == "sync" && args.len() == 3 {
+            cmd_sync(dir, args[2])?
+        } else if cmd == "chain" {
+            cmd_chain(dir, count)?
+        } else {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 2
+        }
+        0
+    } catch {
+        Invalid { why } => {
+            std.sys.Stdio.eprintln("error: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: can't access $path")
+            1
+        }
+    }
+    code
+}
+
+priv fn guarded(dir: str, exclusive: bool, action: () -> u8 from { action }) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = std.path.join(dir, "node.lock")
+    let mode: std.os.FlockMode = if exclusive { .Exclusive } else { .Shared }
+    let got: Option<u8> = try { .Some(std.sys.Fs.with_lock(path, mode, { => action() })?) } catch { std.sys.IoError { .. } => .None }
+    match got {
+        .Some(code) => code,
+        .None => {
+            std.sys.Stdio.eprintln("error: can't lock $path")
+            1
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError, Invalid } {
+    if args.len() == 1 && args[0] == "bench" {
+        cmd_bench()?
+        return 0
+    }
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return 2
+    }
+    let dir: str = args[0].clone()
+    let cmd: str = args[1].clone()
+    if cmd == "bench" {
+        cmd_bench()?
+        return 0
+    }
+    if cmd == "init" { std.sys.Fs.make_dir_all(dir)? }
+    if cmd == "serve" {
+        // Takes the lock only for moments, so other commands can run beside it.
+        let options = parse_serve(args)?
+        std.sys.Fs.make_dir_all(dir)?
+        cmd_serve(dir, options)?
+        return 0
+    }
+    let count: u64 = if cmd == "mine" { count_arg(args, 1)? } else if cmd == "chain" { count_arg(args, 10)? } else { 0 }
+    let exclusive: bool = cmd == "init" || cmd == "fresh" || cmd == "mine" || cmd == "send" || cmd == "sync"
+    guarded(dir, exclusive, { => dispatch(dir, cmd, args, count) })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try { run(std.os.args())? } catch {
+            Invalid { why } => {
+                std.sys.Stdio.eprintln("error: $why")
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("error: can't access $path")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace qbtc
+
+/// A dialler and an answerer that have shaken hands.
+priv fn paired() -> (Secure, Secure) {
+    let to_b = std.bytes.Bytes.new()
+    let to_a = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let a = Secure.dial(std.crypto.sha512("a"), mut to_b)
+    let b = Secure.answer(std.crypto.sha256("b"))
+    assert b.receive(to_b, mut plain, mut to_a) == "" && b.ready() && !a.ready()
+    to_b.clear()
+    assert a.receive(to_a, mut plain, mut to_b) == "" && a.ready()
+    assert to_b.is_empty() && plain.is_empty()
+    (move a, move b)
+}
+
+test "both directions carry data of any size, in any pieces" {
+    let (a, b) = paired()
+    let big = std.bytes.Bytes.new()
+    for i in 0..200000 { big.push_byte((i * 7 % 251).to_u8()) }
+    let wire = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    a.seal("hello", mut wire)
+    a.seal(big, mut wire)
+    let got = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < wire.len() {
+        let end: u64 = std.num.min(at + 1 + at % 5000, wire.len())
+        assert b.receive(wire.view_range(at, end), mut got, mut none) == ""
+        at = end
+    }
+    assert got.len() == 200005 && got.view_range(0, 5) == std.bytes.of_str("hello") && got.view_range(5, 200005) == big.view_of()
+    wire.clear()
+    got.clear()
+    b.seal("and back", mut wire)
+    assert a.receive(wire, mut got, mut none) == "" && got.view_of() == std.bytes.of_str("and back")
+}
+
+test "the wire shows neither the message nor a repeat" {
+    let (a, b) = paired()
+    let one = std.bytes.Bytes.new()
+    let two = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    a.seal("attack at dawn", mut one)
+    a.seal("attack at dawn", mut two)
+    b.seal("attack at dawn", mut back)
+    assert one.len() == 4 + 14 + 16
+    assert one.view_of() != two.view_of() && one.view_of() != back.view_of()
+    assert !std.enc.hex_str(one).contains(std.enc.hex_str(std.bytes.of_str("attack")))
+}
+
+test "changed, repeated, reordered and reflected records don't open" {
+    let first = std.bytes.Bytes.new()
+    let next = std.bytes.Bytes.new()
+    let (a, _) = paired()
+    a.seal("pay bob", mut first)
+    a.seal("pay eve", mut next)
+    let none = std.bytes.Bytes.new()
+    for i in 0..first.len() {
+        let bad: Vec<u8> = first.view_of().to_vec()
+        bad[i] = bad[i] ^ 1
+        let (_, b) = paired()
+        let got = std.bytes.Bytes.new()
+        let why: str = b.receive(bad, mut got, mut none)
+        // A longer length merely waits for the rest.
+        assert got.is_empty() && (why != "" || i < 4)
+    }
+    let tampered = "sent a record that was tampered with"
+    let got = std.bytes.Bytes.new()
+    let (_, b) = paired()
+    assert b.receive(next, mut got, mut none) == tampered
+    let (c, d) = paired()
+    assert d.receive(first, mut got, mut none) == ""
+    assert d.receive(first, mut got, mut none) == tampered && got.view_of() == std.bytes.of_str("pay bob")
+    assert c.receive(first, mut got, mut none) == tampered
+}
+
+test "a meddled handshake never leads to a working connection" {
+    let hello = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    let _ = Secure.dial(std.crypto.sha512("a"), mut hello)
+    let web = Secure.answer(std.crypto.sha256("b"))
+    assert web.receive("GET / HTTP/1.1", mut none, mut hello) == "doesn't speak qbtc"
+    let size: u64 = hello.len()
+    let i: u64 = 0
+    while i < size + mlkem.CIPHER_LEN {
+        let to_b = std.bytes.Bytes.new()
+        let to_a = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let a = Secure.dial(std.crypto.sha512("a"), mut to_b)
+        let b = Secure.answer(std.crypto.sha256("b"))
+        if i < to_b.len() { to_b.set(i, to_b.byte(i) ^ 1) }
+        let refused: bool = b.receive(to_b, mut plain, mut to_a) != ""
+        if i >= to_b.len() { to_a.set(i - to_b.len(), to_a.byte(i - to_b.len()) ^ 1) }
+        if !refused {
+            let _ = a.receive(to_a, mut plain, mut none)
+            let wire = std.bytes.Bytes.new()
+            a.seal("secret", mut wire)
+            assert b.receive(wire, mut plain, mut none) != "" && plain.is_empty()
+        }
+        i += 97
+    }
+}

@@ -1,0 +1,401 @@
+/// The node: checks every rule itself and follows the valid chain with the most work.
+namespace qbtc
+
+/// An unspent output.
+@derive(Copy)
+pub struct Coin { pub value: u64, pub owner: [u8; 64], pub height: u64, pub coinbase: bool }
+
+/// One key a wallet may spend with: who owns the coins, and which scheme signs for them.
+@derive(Copy)
+pub struct Account { pub owner: [u8; 64], pub scheme: u8 }
+
+/// A block hash as a map key.
+@derive(Copy, Eq, Hash)
+priv struct BlockId { hash: [u8; 64] }
+
+priv struct Spent { at: OutPoint, coin: Coin }
+
+/// A known block, on the active chain or on a fork.
+priv struct Node {
+    hash: [u8; 64]
+    block: Block
+    /// Index of the previous block; genesis points at itself.
+    parent: u64
+    height: u64
+    /// Total work from genesis up to here. This, not length, decides which chain wins.
+    work: uint.U256
+    /// The coins this block spent, kept so it can be disconnected.
+    undo: Vec<Spent>
+    bad: bool
+}
+
+pub struct Chain {
+    priv nodes: Vec<Node>
+    priv by_hash: Map<BlockId, u64>
+    /// Node indices of the winning chain, by height.
+    priv active: Vec<u64>
+    priv coins: Map<OutPoint, Coin>
+    priv pool: Vec<Tx>
+}
+
+@derive(Copy, Eq)
+pub enum Accepted {
+    Known
+    /// The block extends the active chain.
+    Extended
+    /// Valid proof of work, but on a fork with no more work than ours.
+    Side
+    /// A fork overtook us: this many of our blocks were undone.
+    Reorg { dropped: u64 }
+}
+
+pub fn Chain.new() -> Chain {
+    let txs: Vec<Tx> = []
+    let header = Header { prev: hash512(GENESIS_TAG, "", ""), merkle: merkle_root(txs), time: GENESIS_TIME, bits: EASIEST_BITS, nonce: 0 }
+    let hash = header.hash()
+    let node = Node { hash, block: Block { header, txs }, parent: 0, height: 0, work: uint.U256.zero(), undo: [], bad: false }
+    let by_hash: Map<BlockId, u64> = Map.new()
+    by_hash.insert(BlockId { hash }, 0)
+    Chain { nodes: [move node], by_hash, active: [0], coins: Map.new(), pool: [] }
+}
+
+pub fn Chain.tip(c: Chain) -> u64 { c.active[c.active.len() - 1] }
+pub fn Chain.height(c: Chain) -> u64 { c.active.len() - 1 }
+pub fn Chain.tip_hash(c: Chain) -> [u8; 64] { c.nodes[c.tip()].hash }
+pub fn Chain.work(c: Chain) -> uint.U256 { c.nodes[c.tip()].work }
+pub fn Chain.pending(c: Chain) -> [Tx] { c.pool.view_of() }
+pub fn Chain.has(c: Chain, hash: [u8; 64]) -> bool { c.by_hash.contains(BlockId { hash }) }
+/// The owner of an unspent coin, if it exists.
+pub fn Chain.coin_owner(c: Chain, at: OutPoint) -> Option<[u8; 64]> {
+    match c.coins.get_view(at) {
+        .Some(coin) => .Some(coin.owner),
+        .None => .None,
+    }
+}
+/// The active block at `height`, which must exist.
+pub fn Chain.block_at(c: Chain, height: u64) -> view Block { c.nodes[c.active[height]].block }
+
+/// Everything ever minted and not burned as unclaimed reward.
+pub fn Chain.supply(c: Chain) -> u64 {
+    let total: u64 = 0
+    for coin in c.coins.values_view() { total += coin.value }
+    total
+}
+
+/// Coins of `owner`: spendable in the next block, and still locked.
+pub fn Chain.balance(c: Chain, owner: [u8; 64]) -> (u64, u64) {
+    let ready: u64 = 0
+    let locked: u64 = 0
+    for coin in c.coins.values_view() {
+        if coin.owner == owner {
+            if coin.is_mature(c.height() + 1) { ready += coin.value } else { locked += coin.value }
+        }
+    }
+    (ready, locked)
+}
+
+/// A reward can vanish in a reorg, so it may only be spent once it's buried.
+priv fn Coin.is_mature(coin: Coin, height: u64) -> bool { !coin.coinbase || height >= coin.height + MATURITY }
+
+// ---- Difficulty and time ----
+
+pub fn Chain.ancestor(c: Chain, from: u64, steps: u64) -> u64 {
+    let at: u64 = from
+    for _ in 0..steps { at = c.nodes[at].parent }
+    at
+}
+
+/// How many headers it takes to judge the next one: a whole window plus the one before it, which also
+/// covers the 11 of the median.
+pub const RECENT: u64 = WINDOW + 1
+
+/// The last `RECENT` headers up to node `at`, oldest first.
+pub fn Chain.recent(c: Chain, at: u64) -> Vec<Header> {
+    let out: Vec<Header> = [c.nodes[at].block.header]
+    let here: u64 = at
+    while out.len() < RECENT && c.nodes[here].height > 0 {
+        here = c.nodes[here].parent
+        out.push(c.nodes[here].block.header)
+    }
+    out.reverse()
+    out
+}
+
+/// The difficulty the block after `recent` must have, the last of which is at `height`: retargeted once
+/// per window so that blocks keep arriving every `SPACING` seconds, moving at most fourfold.
+priv fn next_bits(recent: Vec<Header>, height: u64) -> u32 {
+    let last = recent[recent.len() - 1]
+    if (height + 1) % WINDOW != 0 { return last.bits }
+    let steps: u64 = if height < WINDOW { height } else { WINDOW }
+    let first = recent[recent.len() - 1 - steps]
+    let expected: u64 = steps * SPACING
+    let actual: u64 = if last.time > first.time { last.time - first.time } else { 0 }
+    actual = std.num.clamp(actual, expected / 4, expected * 4)
+    let .Some(old) = target_of(last.bits) else { return last.bits }
+    let .Some(easiest) = target_of(EASIEST_BITS) else { return last.bits }
+    let target = old.wrapping_mul_u64(actual).div(uint.U256.from_u64(expected)) ?? old
+    bits_of(target.min(easiest))
+}
+
+/// Median time of the last 11 blocks. A new block must be later, so no single miner controls the clock.
+priv fn median_time(recent: Vec<Header>) -> u64 {
+    let from: u64 = if recent.len() > 11 { recent.len() - 11 } else { 0 }
+    let times: Vec<u64> = [h.time for h in recent[from..]]
+    times.sort()
+    times[times.len() / 2]
+}
+
+/// Every rule a header can be held to without its transactions, given the headers before it. Answers
+/// the work it adds. Meeting them costs real hashing, so this comes before anything expensive.
+pub fn check_header(h: Header, recent: Vec<Header>, height: u64, now: u64) -> uint.U256 fails { Invalid } {
+    if h.bits != next_bits(recent, height) { fail Invalid { why: "wrong difficulty" } }
+    let .Some(target) = target_of(h.bits) else { fail Invalid { why: "malformed difficulty" } }
+    if !h.meets(target) { fail Invalid { why: "not enough proof of work" } }
+    if h.time <= median_time(recent) { fail Invalid { why: "timestamp too old" } }
+    if h.time > now + 7200 { fail Invalid { why: "timestamp too far in the future" } }
+    work_of(target)
+}
+
+// ---- Validation ----
+
+/// Checks `t` against the coins that exist and returns its fee. This is where theft and double spends
+/// die: a spent coin is simply no longer in the map.
+priv fn check_spend(coins: Map<OutPoint, Coin>, t: Tx, height: u64) -> u64 fails { Invalid } {
+    let paid_in: u64 = 0
+    let msg = t.sighash()
+    for i in t.inputs {
+        let .Some(coin) = coins.get_view(i.prev) else { fail Invalid { why: "coin doesn't exist or is already spent" } }
+        if !coin.is_mature(height) { fail Invalid { why: "block reward isn't mature yet" } }
+        if !scheme_known(i.scheme) { fail Invalid { why: "unknown signature scheme" } }
+        if owner_of(i.scheme, i.public) != coin.owner { fail Invalid { why: "public key doesn't own the coin" } }
+        // WOTS+ signs a 32-byte digest; ML-DSA signs the full 64-byte SHA-512 digest.
+        let ok: bool = if i.scheme == SCHEME_WOTS { wots.verify(i.public, wots_digest(msg), i.sig) } else { mldsa.verify(i.public, msg, i.sig) }
+        if !ok { fail Invalid { why: "bad signature" } }
+        paid_in += coin.value
+    }
+    let paid_out: u64 = 0
+    for o in t.outputs { paid_out += o.value }
+    if paid_out > paid_in { fail Invalid { why: "spends more than its inputs hold" } }
+    paid_in - paid_out
+}
+
+priv fn add_outputs(mut coins: Map<OutPoint, Coin>, t: Tx, height: u64) {
+    let txid = t.id()
+    for n in 0..t.outputs.len() {
+        let o = t.outputs[n]
+        coins.insert(OutPoint { txid, index: n.to_u32() }, Coin { value: o.value, owner: o.owner, height, coinbase: t.is_coinbase() })
+    }
+}
+
+/// Reverses the first `count` transactions of a block.
+priv fn unapply(mut coins: Map<OutPoint, Coin>, b: Block, count: u64, undo: Vec<Spent>) {
+    for s in undo { coins.insert(s.at, s.coin) }
+    // After restoring, so that coins both made and spent in this block disappear too.
+    for n in 0..count {
+        let txid = b.txs[n].id()
+        for k in 0..b.txs[n].outputs.len() { let _ = coins.remove(OutPoint { txid, index: k.to_u32() }) }
+    }
+}
+
+/// Applies a whole block to the coins, or leaves them untouched and fails.
+priv fn apply(mut coins: Map<OutPoint, Coin>, b: Block, height: u64) -> Vec<Spent> fails { Invalid } {
+    let undo: Vec<Spent> = []
+    let done: u64 = 0
+    let fees: u64 = 0
+    for t in b.txs {
+        if !t.is_coinbase() {
+            let fee: u64 = try { check_spend(coins, t, height)? } catch {
+                Invalid { why } => {
+                    unapply(mut coins, b, done, undo)
+                    fail Invalid { why }
+                }
+            }
+            fees += fee
+            for i in t.inputs {
+                if coins.remove(i.prev) is .Some(coin) { undo.push(Spent { at: i.prev, coin }) }
+            }
+        }
+        add_outputs(mut coins, t, height)
+        done += 1
+    }
+    let minted: u64 = 0
+    for o in b.txs[0].outputs { minted += o.value }
+    if minted > subsidy(height) + fees {
+        unapply(mut coins, b, done, undo)
+        fail Invalid { why: "coinbase mints more than the reward plus fees" }
+    }
+    undo
+}
+
+/// The rules about a block's contents that need no coins: size and structure.
+priv fn check_body(b: Block, height: u64) fails { Invalid } {
+    if b.encode().len() > MAX_BLOCK_BYTES { fail Invalid { why: "block too large" } }
+    if b.txs.is_empty() || !b.txs[0].is_coinbase() { fail Invalid { why: "first transaction must be the coinbase" } }
+    if b.txs[0].height != height { fail Invalid { why: "coinbase has the wrong height" } }
+    if merkle_root(b.txs) != b.header.merkle { fail Invalid { why: "merkle root doesn't match" } }
+    for n in 0..b.txs.len() {
+        if n > 0 && b.txs[n].is_coinbase() { fail Invalid { why: "more than one coinbase" } }
+        b.txs[n].check_shape()?
+    }
+}
+
+// ---- Fork choice ----
+
+/// Checks a block from anywhere and adds it, switching chains if its branch now has the most work.
+pub fn Chain.accept(mut c: Chain, move b: Block, now: u64) -> Accepted fails { Invalid } {
+    let hash = b.header.hash()
+    if c.by_hash.contains(BlockId { hash }) { return .Known }
+    let parent: u64 = match c.by_hash.lookup(BlockId { hash: b.header.prev }) {
+        .Some(p) => p,
+        .None => fail Invalid { why: "previous block is unknown" },
+    }
+    if c.nodes[parent].bad { fail Invalid { why: "builds on an invalid block" } }
+    let height: u64 = c.nodes[parent].height + 1
+    let added = check_header(b.header, c.recent(parent), height - 1, now)?
+    check_body(b, height)?
+    let work = c.nodes[parent].work.wrapping_add(added)
+    let at: u64 = c.nodes.len()
+    c.nodes.push(Node { hash, block: move b, parent, height, work, undo: [], bad: false })
+    c.by_hash.insert(BlockId { hash }, at)
+    // On a tie, stay with the chain seen first.
+    if !work.gt(c.work()) { return .Side }
+    c.activate(at)?
+}
+
+priv fn Chain.disconnect_tip(mut c: Chain) {
+    let at: u64 = c.tip()
+    unapply(mut c.coins, c.nodes[at].block, c.nodes[at].block.txs.len(), c.nodes[at].undo)
+    c.active.truncate(c.active.len() - 1)
+}
+
+priv fn Chain.connect(mut c: Chain, at: u64) fails { Invalid } {
+    let undo: Vec<Spent> = apply(mut c.coins, c.nodes[at].block, c.nodes[at].height)?
+    c.nodes[at].undo = move undo
+    c.active.push(at)
+}
+
+/// Makes `target` the tip: undo our blocks back to the fork, then apply the other branch. If that branch
+/// breaks a rule, it's marked bad and our own chain is put back.
+priv fn Chain.activate(mut c: Chain, target: u64) -> Accepted fails { Invalid } {
+    let attach: Vec<u64> = []
+    let at: u64 = target
+    while c.nodes[at].height >= c.active.len() || c.active[c.nodes[at].height] != at {
+        attach.push(at)
+        at = c.nodes[at].parent
+    }
+    attach.reverse()
+    let fork_len: u64 = c.nodes[at].height + 1
+    let dropped: Vec<u64> = c.active[fork_len..].to_vec()
+    while c.active.len() > fork_len { c.disconnect_tip() }
+    for n in 0..attach.len() {
+        try { c.connect(attach[n])? } catch {
+            Invalid { why } => {
+                for k in n..attach.len() { c.nodes[attach[k]].bad = true }
+                while c.active.len() > fork_len { c.disconnect_tip() }
+                for d in dropped { c.connect(d)? }
+                fail Invalid { why }
+            }
+        }
+    }
+    c.refill_pool(dropped)
+    if dropped.is_empty() { .Extended } else { .Reorg { dropped: dropped.len() } }
+}
+
+// ---- Mempool and mining ----
+
+/// Re-checks waiting transactions after the tip moved, and gives those of undone blocks a second chance.
+priv fn Chain.refill_pool(mut c: Chain, dropped: Vec<u64>) {
+    let retry: Vec<Tx> = []
+    for d in dropped {
+        for t in c.nodes[d].block.txs {
+            if !t.is_coinbase() { retry.push(t.clone()) }
+        }
+    }
+    for t in std.mem.take(mut c.pool) { retry.push(t.clone()) }
+    for t in move retry {
+        // Confirmed or conflicting now: dropping it is the point.
+        let _ = try c.submit(move t)
+    }
+}
+
+/// Adds a transaction to the mempool, where it waits for a miner. The first of two conflicting spends
+/// wins here, but only a block settles it.
+pub fn Chain.submit(mut c: Chain, move t: Tx) fails { Invalid } { c.submit_paying(move t, 0)? }
+
+/// `submit`, for a transaction that must pay at least `rate` units per byte: what a stranger's data
+/// costs them.
+pub fn Chain.submit_paying(mut c: Chain, move t: Tx, rate: u64) fails { Invalid } {
+    if t.is_coinbase() { fail Invalid { why: "a coinbase can't be submitted" } }
+    t.check_shape()?
+    for other in c.pool {
+        for a in other.inputs {
+            for b in t.inputs {
+                if a.prev == b.prev { fail Invalid { why: "conflicts with a waiting transaction" } }
+            }
+        }
+    }
+    let fee: u64 = check_spend(c.coins, t, c.height() + 1)?
+    if fee < rate * t.encode().len() { fail Invalid { why: "fee too low" } }
+    c.pool.push(move t)
+}
+
+/// An unmined block on top of the tip, paying the reward and all fees to `owner`.
+pub fn Chain.template(c: Chain, owner: [u8; 64], now: u64) -> Block {
+    let height: u64 = c.height() + 1
+    let ranked: Vec<(u64, u64, u64)> = []
+    for n in 0..c.pool.len() {
+        let size: u64 = c.pool[n].encode().len()
+        let fee: u64 = check_spend(c.coins, c.pool[n], height) ?? 0
+        ranked.push((fee / size, n, size))
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    let picked: Vec<Tx> = []
+    let room: u64 = MAX_BLOCK_BYTES - 1000
+    let fees: u64 = 0
+    for r in ranked {
+        if r.2 <= room {
+            room -= r.2
+            fees += check_spend(c.coins, c.pool[r.1], height) ?? 0
+            picked.push(c.pool[r.1].clone())
+        }
+    }
+    let txs: Vec<Tx> = [Tx { height, inputs: [], outputs: [TxOut { value: subsidy(height) + fees, owner }] }]
+    for t in move picked { txs.push(move t) }
+    let recent = c.recent(c.tip())
+    let time: u64 = std.num.max(now, median_time(recent) + 1)
+    let header = Header { prev: c.tip_hash(), merkle: merkle_root(txs), time, bits: next_bits(recent, c.height()), nonce: 0 }
+    Block { header, txs }
+}
+
+/// Builds an unsigned payment from any coin whose owner is in `accounts`, paying `to` and sending
+/// change to `change`. Each input remembers the scheme its owner's coins need. The fee is `rate`
+/// units per byte; ML-DSA-87 inputs are about 7.3 kB, WOTS+ about 2.2 kB.
+pub fn Chain.payment(c: Chain, accounts: Vec<Account>, to: [u8; 64], change: [u8; 64], amount: u64, rate: u64) -> Tx fails { Invalid } {
+    if amount == 0 || amount > MAX_MONEY { fail Invalid { why: "amount out of range" } }
+    let inputs: Vec<TxIn> = []
+    let have: u64 = 0
+    // The fixed fields, and two outputs of 72 bytes.
+    let bytes: u64 = 16 + 2 * 72
+    let points = c.coins.keys_view()
+    let coins = c.coins.values_view()
+    for n in 0..points.len() {
+        let taken = false
+        for t in c.pool {
+            for i in t.inputs { if i.prev == points[n] { taken = true } }
+        }
+        if taken || !coins[n].is_mature(c.height() + 1) { continue() }
+        let scheme: u8 = 0
+        for a in accounts { if a.owner == coins[n].owner { scheme = a.scheme } }
+        if scheme == 0 { continue() }
+        inputs.push(TxIn { prev: points[n], scheme, public: [], sig: [] })
+        have += coins[n].value
+        bytes += 69 + scheme_public_len(scheme) + scheme_sig_len(scheme)
+        let need: u64 = amount + bytes * rate
+        if have >= need {
+            let outputs: Vec<TxOut> = [TxOut { value: amount, owner: to }]
+            if have > need { outputs.push(TxOut { value: have - need, owner: change }) }
+            return Tx { height: 0, inputs, outputs }
+        }
+    }
+    fail Invalid { why: "not enough spendable coins" }
+}

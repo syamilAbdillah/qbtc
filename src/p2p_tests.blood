@@ -1,0 +1,503 @@
+namespace qbtc
+
+priv fn hub_on(move c: Chain, tag: u8) -> Hub { Hub.new(move c, [tag; 8], FAR, 0) }
+
+/// An address on this machine.
+priv fn spot(n: u16) -> Addr { Addr { ip: 0x7f000001, port: 7000 + n } }
+
+/// Connects two hubs, each knowing the other by the given id.
+priv fn link(mut a: Hub, b_id: u64, mut b: Hub, a_id: u64) {
+    a.join(b_id, "b", spot(2), true)
+    b.join(a_id, "a", Addr { ip: spot(1).ip, port: 0 }, false)
+}
+
+/// Carries bytes both ways, in pieces of `step`, until neither side has more to say.
+priv fn talk_in(mut a: Hub, b_id: u64, mut b: Hub, a_id: u64, step: u64) {
+    for _ in 0..500 {
+        a.tick(FAR, 0)
+        b.tick(FAR, 0)
+        let moved: u64 = carry(mut a, b_id, mut b, a_id, step) + carry(mut b, a_id, mut a, b_id, step)
+        if moved == 0 { return }
+    }
+    assert false
+}
+
+priv fn talk(mut a: Hub, b_id: u64, mut b: Hub, a_id: u64) { talk_in(mut a, b_id, mut b, a_id, 1000000) }
+
+priv fn carry(mut from: Hub, to_id: u64, mut to: Hub, from_id: u64, step: u64) -> u64 {
+    let .Some(n) = from.find(to_id) else { return 0 }
+    let raw: Vec<u8> = from.peers[n].outbox.view_of().to_vec()
+    from.peers[n].outbox.clear()
+    from.fill(n)
+    let at: u64 = 0
+    while at < raw.len() {
+        let end: u64 = std.num.min(at + step, raw.len())
+        to.receive(from_id, raw[at..end])
+        at = end
+    }
+    raw.len()
+}
+
+priv fn fault_of(hub: Hub, id: u64) -> str {
+    if hub.find(id) is .Some(n) { hub.peers[n].fault.clone() } else { "gone" }
+}
+
+priv fn frame(kind: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(FRAME_MAGIC)
+    out.push_byte(kind)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// A hub at five blocks with one stranger (id 1) who has said a proper hello and offered nothing.
+priv fn greeted() -> Hub fails { Invalid } {
+    let hub = hub_on(funded(key("alice"))?, 1)
+    let stranger = hub_on(Chain.new(), 2)
+    hub.join(1, "stranger", Addr { ip: 0x08080808, port: 0 }, false)
+    stranger.join(1, "hub", spot(1), true)
+    hub.receive(1, stranger.peers[0].outbox.view_of().to_vec())
+    // Nothing beyond the genesis block.
+    hub.receive(1, frame(MSG_HEADERS, ""))
+    assert fault_of(hub, 1) == ""
+    hub.peers[0].outbox.clear()
+    hub
+}
+
+test "a new node fetches the chain and the waiting transactions" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let a = hub_on(funded(alice)?, 1)
+    a.chain.submit(pay(a.chain, alice, bob, COIN)?)?
+    let b = hub_on(Chain.new(), 2)
+    link(mut a, 7, mut b, 9)
+    talk(mut a, 7, mut b, 9)
+    assert b.chain.tip_hash() == a.chain.tip_hash()
+    assert b.chain.pending().len() == 1
+    assert fault_of(a, 7) == "" && fault_of(b, 9) == ""
+}
+
+test "messages survive arriving a few bytes at a time" {
+    let a = hub_on(funded(key("alice"))?, 1)
+    let b = hub_on(Chain.new(), 2)
+    link(mut a, 1, mut b, 1)
+    talk_in(mut a, 1, mut b, 1, 7)
+    assert b.chain.tip_hash() == a.chain.tip_hash()
+}
+
+test "news travels through a node in the middle, both ways" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let a = hub_on(funded(alice)?, 1)
+    let mid = hub_on(Chain.new(), 2)
+    let c = hub_on(Chain.new(), 3)
+    link(mut a, 1, mut mid, 1)
+    link(mut mid, 2, mut c, 1)
+    for _ in 0..3 {
+        talk(mut a, 1, mut mid, 1)
+        talk(mut mid, 2, mut c, 1)
+    }
+    assert c.chain.tip_hash() == a.chain.tip_hash()
+
+    // A payment enters at one end and is mined at the other.
+    assert a.add_tx(pay(a.chain, alice, bob, COIN)?, 0) is .None
+    talk(mut a, 1, mut mid, 1)
+    talk(mut mid, 2, mut c, 1)
+    assert c.chain.pending().len() == 1
+    let b = c.chain.template(bob, GENESIS_TIME + 60)
+    mine(mut b)
+    let _ = c.add_block(move b)?
+    talk(mut mid, 2, mut c, 1)
+    talk(mut a, 1, mut mid, 1)
+    assert a.chain.tip_hash() == c.chain.tip_hash()
+    assert a.chain.pending().len() == 0 && a.chain.balance(bob).0 == COIN
+}
+
+test "after a split, both sides settle on the chain with the most work" {
+    let alice = owner_of(SCHEME_MLDSA87, key("alice").public)
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let a = hub_on(funded(key("alice"))?, 1)
+    let b = hub_on(funded(key("alice"))?, 2)
+    // Offers of three make both branches span several rounds.
+    a.batch = 3
+    b.batch = 3
+    for _ in 0..8 { grow(mut a.chain, alice)? }
+    for _ in 0..11 { grow(mut b.chain, bob)? }
+    assert a.chain.tip_hash() != b.chain.tip_hash()
+    link(mut a, 1, mut b, 1)
+    talk(mut a, 1, mut b, 1)
+    assert a.chain.height() == 16 && a.chain.tip_hash() == b.chain.tip_hash()
+    assert fault_of(a, 1) == "" && fault_of(b, 1) == ""
+}
+
+test "a block that arrives far ahead of us triggers catching up" {
+    let alice = owner_of(SCHEME_MLDSA87, key("alice").public)
+    let a = hub_on(Chain.new(), 1)
+    let b = hub_on(Chain.new(), 2)
+    link(mut a, 1, mut b, 1)
+    talk(mut a, 1, mut b, 1)
+    // Only the last of these is announced.
+    for _ in 0..6 { grow(mut a.chain, alice)? }
+    talk(mut a, 1, mut b, 1)
+    assert b.chain.height() == 6
+}
+
+test "peers that break the protocol are dropped" {
+    let long: Vec<u8> = frame(MSG_TX, "")
+    long[7] = 255
+    let odd: Vec<u8> = std.bytes.Bytes.zeroed(65).into_vec()
+    let cases: Vec<(Vec<u8>, str)> = [
+        (std.bytes.of_str("GET / HTTP/1.1\r\n\r\n"), "doesn't speak qbtc"),
+        (move long, "sent an oversized message"),
+        (frame(MSG_LOCATE, odd), "sent a malformed list"),
+        (frame(MSG_HEADERS, odd), "sent malformed headers"),
+        (frame(MSG_ADDRS, ""), "sent addresses nobody asked for"),
+        (frame(MSG_TX, "junk"), "sent an unreadable transaction"),
+        (frame(99, ""), "sent an unknown message"),
+        (frame(MSG_BLOCK, Chain.new().block_at(0).encode()), "sent a block nobody asked for"),
+    ]
+    for case in cases {
+        let hub = greeted()?
+        hub.receive(1, case.0)
+        assert fault_of(hub, 1) == case.1
+        assert hub.chain.height() == 5 && hub.peers[0].offence
+    }
+    let hub = hub_on(Chain.new(), 1)
+    hub.join(1, "rude", spot(9), false)
+    hub.receive(1, frame(MSG_POOL, ""))
+    assert fault_of(hub, 1) == "skipped the hello"
+    // A hub that dials itself hears its own tag.
+    let me = hub_on(Chain.new(), 1)
+    me.join(1, "me", spot(1), true)
+    me.receive(1, me.peers[0].outbox.view_of().to_vec())
+    assert fault_of(me, 1) == "is this very node"
+    assert !me.book.hear(spot(1), 0) && me.book.hear(spot(2), 0)
+    // A big block nobody asked for is refused at its announced size, before we'd buffer it.
+    hub = greeted()?
+    let huge: Vec<u8> = frame(MSG_BLOCK, "")
+    huge[7] = 32
+    hub.receive(1, huge)
+    assert fault_of(hub, 1) == "sent a block nobody asked for"
+}
+
+test "an invalid block or a forged payment costs the peer its connection" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let hub = greeted()?
+    let bad = hub.chain.template(bob, GENESIS_TIME + 60)
+    bad.txs[0].outputs[0].value += 1
+    seal(mut bad)
+    hub.receive(1, frame(MSG_HEADERS, bad.header.encode()))
+    hub.receive(1, frame(MSG_BLOCK, bad.encode()))
+    assert fault_of(hub, 1) == "sent an invalid block: coinbase mints more than the reward plus fees"
+    assert hub.chain.height() == 5
+
+    hub = greeted()?
+    let t = pay(hub.chain, alice, bob, COIN)?
+    t.outputs[0].value += 1
+    hub.receive(1, frame(MSG_TX, t.encode()))
+    assert fault_of(hub, 1) == "sent a forged transaction"
+    assert hub.chain.pending().len() == 0
+
+    // Losing a race isn't a crime: an honest double of a waiting payment is just ignored.
+    hub = greeted()?
+    let first = pay(hub.chain, alice, bob, COIN)?
+    let second = pay(hub.chain, alice, bob, 2 * COIN)?
+    hub.receive(1, frame(MSG_TX, first.encode()))
+    hub.receive(1, frame(MSG_TX, second.encode()))
+    assert fault_of(hub, 1) == "" && hub.chain.pending().len() == 1
+}
+
+test "corrupted traffic never traps and never changes the chain" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let hub = greeted()?
+    let tip = hub.chain.tip_hash()
+    let b = hub.chain.template(bob, GENESIS_TIME + 60)
+    mine(mut b)
+    let raw: Vec<u8> = frame(MSG_HEADERS, b.header.encode())
+    for x in frame(MSG_BLOCK, b.encode()) { raw.push(x) }
+    for x in frame(MSG_TX, pay(hub.chain, alice, bob, COIN)?.encode()) { raw.push(x) }
+    let i: u64 = 0
+    while i < raw.len() {
+        let bad: Vec<u8> = raw.clone()
+        bad[i] = bad[i] ^ 0x41
+        let h = greeted()?
+        h.receive(1, bad)
+        // Damage in the payment comes after a good block.
+        assert h.chain.tip_hash() == tip || h.chain.height() == 6
+        i += if i < 700 { 23 } else { 499 }
+    }
+}
+
+test "silent, stalling and greedy peers are let go" {
+    let hub = hub_on(Chain.new(), 1)
+    hub.join(1, "mute", spot(9), false)
+    hub.tick(FAR, 9)
+    assert fault_of(hub, 1) == ""
+    hub.tick(FAR, 10)
+    assert fault_of(hub, 1) == "never said hello"
+
+    hub = greeted()?
+    hub.tick(FAR, 89)
+    assert fault_of(hub, 1) == ""
+    hub.tick(FAR, 90)
+    assert fault_of(hub, 1) == "went silent"
+
+    // Says hello, but never which blocks it has.
+    let quiet = hub_on(Chain.new(), 2)
+    quiet.join(1, "hub", spot(1), true)
+    hub = hub_on(Chain.new(), 1)
+    hub.join(1, "quiet", spot(9), false)
+    hub.receive(1, quiet.peers[0].outbox.view_of().to_vec())
+    hub.tick(FAR, 59)
+    hub.receive(1, frame(MSG_PING, ""))
+    assert fault_of(hub, 1) == ""
+    hub.tick(FAR, 60)
+    assert fault_of(hub, 1) == "doesn't deliver what it offered"
+
+    // Offers a block, then only ever pings.
+    hub = greeted()?
+    let next = hub.chain.template(owner_of(SCHEME_MLDSA87, key("bob").public), GENESIS_TIME + 60)
+    mine(mut next)
+    hub.receive(1, frame(MSG_HEADERS, next.header.encode()))
+    hub.tick(FAR, 59)
+    hub.receive(1, frame(MSG_PING, ""))
+    assert fault_of(hub, 1) == ""
+    hub.tick(FAR, 60)
+    assert fault_of(hub, 1) == "doesn't deliver what it offered"
+
+    // Asks for the same block over and over without reading the answers.
+    hub = greeted()?
+    let ask: Vec<[u8; 64]> = []
+    for _ in 0..500 { ask.push(hub.chain.tip_hash()) }
+    let list = std.bytes.Bytes.new()
+    for h in ask { list.push_bytes(h) }
+    for _ in 0..40 { hub.receive(1, frame(MSG_GET_BLOCKS, list)) }
+    assert hub.peers[0].outbox.len() < OUTBOX_MARK + MAX_BLOCK_BYTES
+    assert fault_of(hub, 1) == "asks for too much at once"
+}
+
+/// The headers of `c`'s blocks from height `from` on.
+priv fn headers_of(c: Chain, from: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for h in from..c.height() + 1 { out.push_bytes(c.block_at(h).header.encode()) }
+    out.into_vec()
+}
+
+/// Kinds and payloads of the messages waiting for peer `id`, which are taken away.
+priv fn sent_to(mut hub: Hub, id: u64) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    let .Some(n) = hub.find(id) else { return out }
+    let r = std.bytes.Reader.new(hub.peers[n].outbox.view_of())
+    while r.u32_le() is .Some(_) {
+        let kind: u8 = r.u8() ?? 0
+        let len: u64 = (r.u32_le() ?? 0).to_u64()
+        if r.take(len) is .Some(body) { out.push((kind, body.to_vec())) }
+    }
+    hub.peers[n].outbox.clear()
+    out
+}
+
+/// Adds a second stranger, id 2, who has said a proper hello.
+priv fn second(mut hub: Hub) {
+    let other = hub_on(Chain.new(), 3)
+    other.join(1, "hub", spot(1), true)
+    hub.join(2, "second", Addr { ip: 0x09090909, port: 0 }, false)
+    hub.receive(2, other.peers[0].outbox.view_of().to_vec())
+    hub.receive(2, frame(MSG_HEADERS, ""))
+    let _ = sent_to(mut hub, 2)
+}
+
+test "blocks are only fetched once their headers show more work than ours" {
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let hub = greeted()?
+    hub.batch = 500
+    let side = Chain.new()
+    for _ in 0..5 { grow(mut side, bob)? }
+    let known: u64 = hub.chain.nodes.len()
+    // As much work as ours isn't more. Nothing is asked for, and nothing is kept.
+    hub.receive(1, frame(MSG_HEADERS, headers_of(side, 1)))
+    for m in sent_to(mut hub, 1) { assert m.0 != MSG_GET_BLOCKS }
+    assert fault_of(hub, 1) == "" && hub.peers[0].ahead.len() == 0 && hub.chain.nodes.len() == known
+    // Nor can the blocks be pushed on us.
+    hub.receive(1, frame(MSG_BLOCK, side.block_at(1).encode()))
+    assert fault_of(hub, 1) == "sent a block nobody asked for" && hub.chain.nodes.len() == known
+
+    hub = greeted()?
+    grow(mut side, bob)?
+    hub.receive(1, frame(MSG_HEADERS, headers_of(side, 1)))
+    let asked: Vec<(u8, Vec<u8>)> = sent_to(mut hub, 1)
+    assert asked[asked.len() - 1].0 == MSG_GET_BLOCKS && asked[asked.len() - 1].1.len() == 6 * 64
+    for h in 1..7 { hub.receive(1, frame(MSG_BLOCK, side.block_at(h).encode())) }
+    assert fault_of(hub, 1) == "" && hub.chain.tip_hash() == side.tip_hash() && hub.peers[0].ahead.len() == 0
+}
+
+test "headers that break a rule cost the connection" {
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let c = funded(key("alice"))?
+    let good = c.template(bob, GENESIS_TIME + 60)
+    mine(mut good)
+    let far = c.template(bob, FAR + 7201)
+    mine(mut far)
+    let easy = good.clone()
+    while easy.header.meets(target_of(EASIEST_BITS) ?? uint.U256.one()) { easy.header.nonce += 1 }
+    let bits = good.clone()
+    bits.header.bits = EASIEST_BITS - 1
+    mine(mut bits)
+    let old = c.template(bob, GENESIS_TIME + 60)
+    old.header.time = GENESIS_TIME
+    mine(mut old)
+    let loose = good.header.encode()
+    loose.push_bytes(good.header.encode())
+    let cases: Vec<(Vec<u8>, str, bool)> = [
+        (easy.header.encode().into_vec(), "sent an invalid header: not enough proof of work", true),
+        (bits.header.encode().into_vec(), "sent an invalid header: wrong difficulty", true),
+        (old.header.encode().into_vec(), "sent an invalid header: timestamp too old", true),
+        (far.header.encode().into_vec(), "sent an invalid header: timestamp too far in the future", false),
+        (loose.into_vec(), "sent headers that don't link up", true),
+        (good.header.encode().into_vec(), "", false),
+    ]
+    for case in cases {
+        let hub = greeted()?
+        hub.receive(1, frame(MSG_HEADERS, case.0))
+        assert fault_of(hub, 1) == case.1
+        assert hub.peers[0].offence == case.2
+    }
+}
+
+test "held headers are bounded, and long chains still arrive" {
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    // Twenty blocks through a window of eight headers, three at a time.
+    let a = hub_on(funded(key("alice"))?, 1)
+    for _ in 0..15 { grow(mut a.chain, bob)? }
+    let b = hub_on(Chain.new(), 2)
+    a.batch = 3
+    b.batch = 3
+    b.max_ahead = 8
+    link(mut a, 1, mut b, 1)
+    talk(mut a, 1, mut b, 1)
+    assert b.chain.tip_hash() == a.chain.tip_hash() && fault_of(b, 1) == "" && b.peers[0].ahead.len() == 0
+
+    // The last message is short, and part of it doesn't fit.
+    let c = hub_on(funded(key("alice"))?, 1)
+    for _ in 0..5 { grow(mut c.chain, bob)? }
+    let d = hub_on(Chain.new(), 2)
+    for _ in 0..8 { grow(mut d.chain, bob)? }
+    c.batch = 4
+    d.batch = 4
+    d.max_ahead = 9
+    link(mut c, 1, mut d, 1)
+    talk(mut c, 1, mut d, 1)
+    assert d.chain.tip_hash() == c.chain.tip_hash()
+
+    // Two peers withhold the blocks of their chains; together they may hold twice the limit.
+    let hub = greeted()?
+    second(mut hub)
+    hub.max_ahead = 4
+    let side = Chain.new()
+    for _ in 0..7 { grow(mut side, bob)? }
+    hub.receive(1, frame(MSG_HEADERS, headers_of(side, 1)))
+    assert hub.peers[0].ahead.len() <= 4 && hub.peers[1].ahead.len() == 0
+    hub = greeted()?
+    second(mut hub)
+    hub.max_ahead = 6
+    hub.receive(1, frame(MSG_HEADERS, headers_of(side, 1)))
+    assert hub.peers[0].ahead.len() == 6
+    hub.max_ahead = 5
+    hub.receive(2, frame(MSG_HEADERS, headers_of(side, 1)))
+    assert fault_of(hub, 1) == "has more headers than we have room for" && !hub.peers[0].offence && fault_of(hub, 2) == ""
+}
+
+test "a second peer only takes over blocks when the first stops delivering" {
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let hub = greeted()?
+    second(mut hub)
+    let side = Chain.new()
+    for _ in 0..7 { grow(mut side, bob)? }
+    let _ = sent_to(mut hub, 1)
+    for id in 1..3 { hub.receive(id, frame(MSG_HEADERS, headers_of(side, 1))) }
+    assert sent_to(mut hub, 1)[0].0 == MSG_GET_BLOCKS
+    hub.tick(FAR, 4)
+    assert sent_to(mut hub, 2).len() == 0
+    hub.receive(1, frame(MSG_BLOCK, side.block_at(1).encode()))
+    hub.tick(FAR, 8)
+    assert sent_to(mut hub, 2).len() == 0
+    hub.tick(FAR, 9)
+    let asked: Vec<(u8, Vec<u8>)> = sent_to(mut hub, 2)
+    assert asked.len() == 1 && asked[0].0 == MSG_GET_BLOCKS && asked[0].1.len() == 6 * 64
+    for h in 2..8 { hub.receive(2, frame(MSG_BLOCK, side.block_at(h).encode())) }
+    // The first one was merely slow. Its blocks are old news now, not a crime.
+    hub.receive(1, frame(MSG_BLOCK, side.block_at(2).encode()))
+    assert fault_of(hub, 1) == "" && fault_of(hub, 2) == "" && hub.chain.tip_hash() == side.tip_hash()
+}
+
+test "whoever never reads is cut off" {
+    let hub = greeted()?
+    let sent: u64 = 0
+    while fault_of(hub, 1) == "" && sent < 1000000 {
+        hub.receive(1, frame(MSG_LOCATE, hub.chain.nodes[0].hash))
+        sent += 1
+    }
+    assert fault_of(hub, 1) == "doesn't read our answers" && hub.peers[0].outbox.len() < MAX_OUTBOX + 100000
+}
+
+test "strangers' payments must pay for the room they take" {
+    let alice = key("alice")
+    let owner = owner_of(SCHEME_MLDSA87, alice.public)
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let hub = greeted()?
+    let t = hub.chain.payment([Account { owner, scheme: SCHEME_MLDSA87 }], bob, owner, COIN, 0)?
+    t.outputs[1].value -= t.encode().len()
+    sign_mldsa(mut t, alice, std.crypto.sha256("rnd"))
+    hub.receive(1, frame(MSG_TX, t.encode()))
+    assert hub.chain.pending().len() == 0 && fault_of(hub, 1) == ""
+    // The wallet's own estimate covers it exactly.
+    let ok = pay(hub.chain, alice, bob, COIN)?
+    hub.receive(1, frame(MSG_TX, ok.encode()))
+    assert hub.chain.pending().len() == 1
+}
+
+test "nodes learn each other's addresses through a node in the middle" {
+    let mid = hub_on(Chain.new(), 1)
+    let a = hub_on(Chain.new(), 2)
+    let b = hub_on(Chain.new(), 3)
+    mid.listen = spot(1)
+    a.listen = spot(2)
+    b.listen = spot(3)
+    b.seeking = true
+    a.join(1, "mid", spot(1), true)
+    mid.join(1, "a", Addr { ip: spot(0).ip, port: 0 }, false)
+    talk(mut a, 1, mut mid, 1)
+    b.join(1, "mid", spot(1), true)
+    mid.join(2, "b", Addr { ip: spot(0).ip, port: 0 }, false)
+    talk(mut mid, 2, mut b, 1)
+    assert b.book.pick([spot(1)], [], Gate.new(), 0) == .Some(spot(2))
+    assert a.book.pick([spot(1)], [], Gate.new(), 0) is .None
+    assert mid.is_linked(spot(3)) && !mid.is_linked(spot(4))
+    // Asked again too soon, the middle keeps quiet.
+    b.ask_addrs(0)
+    talk(mut mid, 2, mut b, 1)
+    assert b.peers[0].asking && fault_of(mid, 2) == ""
+}
+
+test "of two connections between the same nodes, both sides keep the same one" {
+    for flip in 0..2 {
+        let a = hub_on(Chain.new(), if flip == 0 { 1 } else { 3 })
+        let b = hub_on(Chain.new(), 2)
+        a.join(1, "b", spot(2), true)
+        b.join(1, "a", Addr { ip: spot(1).ip, port: 0 }, false)
+        b.join(2, "a", spot(1), true)
+        a.join(2, "b", Addr { ip: spot(2).ip, port: 0 }, false)
+        for id in 1..3 {
+            let _ = carry(mut a, id, mut b, id, 1000)
+            let _ = carry(mut b, id, mut a, id, 1000)
+        }
+        // The larger tag's own call survives.
+        let kept: u64 = if flip == 0 { 2 } else { 1 }
+        assert fault_of(a, kept) == "" && fault_of(b, kept) == ""
+        assert fault_of(a, 3 - kept) == "is already connected" && fault_of(b, 3 - kept) == "is already connected"
+        assert !a.peers[0].offence && !b.peers[0].offence
+    }
+}

@@ -1,0 +1,189 @@
+/// Transactions: they spend old outputs (coins) and create new ones. There are no balances.
+namespace qbtc
+
+/// Any broken rule, with the reason in words.
+pub struct Invalid { pub why: str }
+
+pub const COIN: u64 = 100000000
+pub const MAX_MONEY: u64 = 21000000 * COIN
+
+/// Signature schemes an input or address may name.
+pub const SCHEME_MLDSA: u8 = 1
+pub const SCHEME_WOTS: u8 = 2
+pub const SCHEME_MLDSA87: u8 = 3
+
+pub fn scheme_known(scheme: u8) -> bool {
+    scheme == SCHEME_MLDSA || scheme == SCHEME_WOTS || scheme == SCHEME_MLDSA87
+}
+
+/// Size of the public key an input of `scheme` carries.
+pub fn scheme_public_len(scheme: u8) -> u64 {
+    if scheme == SCHEME_MLDSA { mldsa.PK_LEN } else if scheme == SCHEME_WOTS { wots.PK_LEN } else if scheme == SCHEME_MLDSA87 { mldsa.PK87_LEN } else { 0 }
+}
+
+/// Size of the signature an input of `scheme` carries.
+pub fn scheme_sig_len(scheme: u8) -> u64 {
+    if scheme == SCHEME_MLDSA { mldsa.SIG_LEN } else if scheme == SCHEME_WOTS { wots.SIG_LEN } else if scheme == SCHEME_MLDSA87 { mldsa.SIG87_LEN } else { 0 }
+}
+
+/// Names one output of one earlier transaction.
+@derive(Copy, Eq, Hash)
+pub struct OutPoint { pub txid: [u8; 64], pub index: u32 }
+
+/// Spends the coin at `prev`. `scheme` names the signature algorithm; `public` must hash to the
+/// coin's owner and `sig` must verify under it.
+pub struct TxIn { pub prev: OutPoint, pub scheme: u8, pub public: Vec<u8>, pub sig: Vec<u8> }
+
+/// `value` in the smallest unit, spendable by whoever knows a key whose public form hashes to `owner`.
+@derive(Copy)
+pub struct TxOut { pub value: u64, pub owner: [u8; 64] }
+
+/// A transaction without inputs is a coinbase: it mints the block reward. Its `height` makes its id
+/// unique; every other transaction has height 0.
+pub struct Tx { pub height: u64, pub inputs: Vec<TxIn>, pub outputs: Vec<TxOut> }
+
+/// SHA-256, used only where a 32-byte value is required: key derivation from the wallet seed and
+/// the digest WOTS+ signs. WOTS+ itself is SHA2-256s, so its hash is fixed by FIPS 205.
+pub fn hash256(tag: str, a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(tag)
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// SHA-512 for everything the chain commits to: transaction ids, owners, signatures' digest,
+/// Merkle nodes, block hashes and address checksums. CNSA 2.0 asks for SHA-384 or SHA-512; this
+/// chain uses the full 64-byte SHA-512 everywhere, with a tag per purpose.
+pub fn hash512(tag: str, a: [u8], b: [u8]) -> [u8; 64] {
+    let h = std.crypto.Sha512.new()
+    h.update(tag)
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// The 64-byte SHA-512 hash of a public key, bound to its signature scheme. The key itself stays
+/// hidden until the first spend.
+pub fn owner_of(scheme: u8, public: [u8]) -> [u8; 64] {
+    let tag: [u8; 1] = [scheme]
+    hash512("qbtc/owner", tag, public)
+}
+
+/// WOTS+ signs 32 bytes (its n = 32), while a transaction digest is 64-byte SHA-512. This folds
+/// the digest into the 32-byte value the one-time key signs, bound to this purpose.
+pub fn wots_digest(sighash: [u8; 64]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("qbtc/wots-sign")
+    h.update(sighash)
+    h.finish()
+}
+
+pub fn Tx.is_coinbase(t: Tx) -> bool { t.inputs.is_empty() }
+
+/// Everything except public keys and signatures.
+priv fn Tx.body(t: Tx) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(t.height)
+    out.push_u32_le(t.inputs.len().to_u32())
+    for i in t.inputs {
+        out.push_bytes(i.prev.txid)
+        out.push_u32_le(i.prev.index)
+        out.push_byte(i.scheme)
+    }
+    out.push_u32_le(t.outputs.len().to_u32())
+    for o in t.outputs {
+        out.push_u64_le(o.value)
+        out.push_bytes(o.owner)
+    }
+    out
+}
+
+pub fn Tx.encode(t: Tx) -> std.bytes.Bytes {
+    let out = t.body()
+    for i in t.inputs {
+        out.push_bytes(i.public)
+        out.push_bytes(i.sig)
+    }
+    out
+}
+
+/// Leaves signatures out, so re-signing can't change a transaction's id.
+pub fn Tx.id(t: Tx) -> [u8; 64] { hash512("qbtc/txid", t.body(), "") }
+
+/// What every input signs: all inputs and all outputs, bound to this network. 64 bytes.
+pub fn Tx.sighash(t: Tx) -> [u8; 64] { hash512("qbtc/sign", GENESIS_TAG, t.body()) }
+
+/// Reads one transaction from untrusted bytes.
+priv fn read_tx(mut r: std.bytes.Reader) -> Option<Tx> {
+    let height = r.u64_le()?
+    let count: u64 = r.u32_le()?.to_u64()
+    if count > r.remaining() / 69 { return .None }
+    let points: Vec<OutPoint> = []
+    let schemes: Vec<u8> = []
+    for _ in 0..count {
+        let txid = to64(r.take(64)?)
+        points.push(OutPoint { txid, index: r.u32_le()? })
+        let scheme = r.u8()?
+        if !scheme_known(scheme) { return .None }
+        schemes.push(scheme)
+    }
+    let made: u64 = r.u32_le()?.to_u64()
+    if made > r.remaining() / 72 { return .None }
+    let outputs: Vec<TxOut> = []
+    for _ in 0..made {
+        let value = r.u64_le()?
+        outputs.push(TxOut { value, owner: to64(r.take(64)?) })
+    }
+    let inputs: Vec<TxIn> = []
+    for n in 0..count {
+        let scheme = schemes[n]
+        let public: Vec<u8> = r.take(scheme_public_len(scheme))?.to_vec()
+        let sig: Vec<u8> = r.take(scheme_sig_len(scheme))?.to_vec()
+        inputs.push(TxIn { prev: points[n], scheme, public, sig })
+    }
+    .Some(Tx { height, inputs, outputs })
+}
+
+/// Copies a 32-byte slice; used for WOTS+ seeds and keys.
+pub fn to32(d: [u8]) -> [u8; 32] requires d.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = d[i] }
+    out
+}
+
+/// Copies a 64-byte slice; used for hashes and owners.
+pub fn to64(d: [u8]) -> [u8; 64] requires d.len == 64 {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 { out[i] = d[i] }
+    out
+}
+
+/// The rules a transaction can be held to without knowing any other transaction.
+pub fn Tx.check_shape(t: Tx) fails { Invalid } {
+    if t.outputs.is_empty() { fail Invalid { why: "transaction has no outputs" } }
+    if !t.is_coinbase() && t.height != 0 { fail Invalid { why: "only a coinbase carries a height" } }
+    let total: u64 = 0
+    for o in t.outputs {
+        // Bounding each step keeps the sum from overflowing, Bitcoin's 2010 inflation bug.
+        if o.value == 0 || o.value > MAX_MONEY { fail Invalid { why: "output value out of range" } }
+        total += o.value
+        if total > MAX_MONEY { fail Invalid { why: "outputs exceed the money supply" } }
+    }
+    let seen: Set<OutPoint> = Set.new()
+    for i in t.inputs {
+        if !scheme_known(i.scheme) { fail Invalid { why: "unknown signature scheme" } }
+        if i.public.len() != scheme_public_len(i.scheme) || i.sig.len() != scheme_sig_len(i.scheme) {
+            fail Invalid { why: "wrong key or signature size for the scheme" }
+        }
+        if !seen.insert(i.prev) { fail Invalid { why: "transaction spends the same coin twice" } }
+    }
+}
+
+/// Fills in one input's scheme, public key and signature. `public` and `sig` must be exactly
+/// the scheme's sizes; the signature must be over `t.sighash()`.
+pub fn Tx.sign_input(mut t: Tx, n: u64, scheme: u8, public: [u8], sig: [u8]) requires n < t.inputs.len() {
+    t.inputs[n].scheme = scheme
+    t.inputs[n].public = public.to_vec()
+    t.inputs[n].sig = sig.to_vec()
+}

@@ -1,0 +1,153 @@
+/// Blocks and proof of work. Every hash here is 64-byte SHA-512.
+namespace qbtc
+
+/// Separates this network's signatures and genesis from any other's.
+pub const GENESIS_TAG: str = "qbtc v3 24/Dec/2026 sha512 mldsa87 not real money"
+pub const GENESIS_TIME: u64 = 1798070400
+
+/// Bitcoin: 600 seconds, 2016 blocks, 210000 blocks, 100 blocks. Shrunk so a laptop shows them all.
+pub const SPACING: u64 = 10
+pub const WINDOW: u64 = 10
+pub const HALVING: u64 = 210000
+pub const MATURITY: u64 = 3
+
+pub const MAX_BLOCK_BYTES: u64 = 4000000
+/// The easiest allowed difficulty: about 4096 hashes per block.
+pub const EASIEST_BITS: u32 = 0x1f0fffff
+
+@derive(Copy)
+pub struct Header {
+    pub prev: [u8; 64]
+    pub merkle: [u8; 64]
+    pub time: u64
+    /// The difficulty target in Bitcoin's compact form.
+    pub bits: u32
+    pub nonce: u64
+}
+
+pub struct Block { pub header: Header, pub txs: Vec<Tx> }
+
+/// 64 (prev) + 64 (merkle) + 8 (time) + 4 (bits) + 8 (nonce) = 148 bytes, hashed with SHA-512.
+pub fn Header.hash(h: Header) -> [u8; 64] {
+    let raw: [u8; 148] = [0; 148]
+    for i in 0..64 {
+        raw[i] = h.prev[i]
+        raw[64 + i] = h.merkle[i]
+    }
+    for i in 0..8 {
+        raw[128 + i] = ((h.time >> (8 * i)) & 255).to_u8()
+        raw[140 + i] = ((h.nonce >> (8 * i)) & 255).to_u8()
+    }
+    for i in 0..4 { raw[136 + i] = ((h.bits.to_u64() >> (8 * i)) & 255).to_u8() }
+    hash512("qbtc/block", raw, "")
+}
+
+/// The same 148 bytes as it travels and is stored.
+pub fn Header.encode(h: Header) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(h.prev)
+    out.push_bytes(h.merkle)
+    out.push_u64_le(h.time)
+    out.push_u32_le(h.bits)
+    out.push_u64_le(h.nonce)
+    out
+}
+
+pub fn read_header(mut r: std.bytes.Reader) -> Option<Header> {
+    let prev = to64(r.take(64)?)
+    let merkle = to64(r.take(64)?)
+    let time = r.u64_le()?
+    let bits = r.u32_le()?
+    let nonce = r.u64_le()?
+    .Some(Header { prev, merkle, time, bits, nonce })
+}
+
+/// Unpacks a compact target; `.None` when it's malformed or easier than the network allows.
+pub fn target_of(bits: u32) -> Option<uint.U256> {
+    let size: u64 = (bits >> 24).to_u64()
+    let mantissa: u32 = bits & 0x00ffffff
+    if mantissa == 0 || mantissa > 0x007fffff || size > 32 { return .None }
+    let m = uint.U256.from_u32(mantissa)
+    let target = if size >= 3 { m.shl(8 * (size - 3)) } else { m.shr(8 * (3 - size)) }
+    if target.is_zero() || target.bit_len() > 244 { return .None }
+    .Some(target)
+}
+
+/// The inverse of `target_of`, rounding down to 23 bits of precision.
+pub fn bits_of(target: uint.U256) -> u32 {
+    let size: u64 = (target.bit_len() + 7) / 8
+    let m: u64 = if size >= 3 { target.shr(8 * (size - 3)).low_u64() } else { target.low_u64() << (8 * (3 - size)) }
+    if m > 0x007fffff { return ((size + 1) << 24 | (m >> 8)).to_u32() }
+    (size << 24 | m).to_u32()
+}
+
+/// Expected number of hashes to find such a block: `2^256 / (target + 1)`.
+/// Proof of work looks at the first 256 bits of the SHA-512 block hash; the rest is still
+/// covered by the hash that names the block and links the chain.
+pub fn work_of(target: uint.U256) -> uint.U256 {
+    let next = target.wrapping_add(uint.U256.one())
+    (target.bit_not().div(next) ?? uint.U256.zero()).wrapping_add(uint.U256.one())
+}
+
+pub fn Header.meets(h: Header, target: uint.U256) -> bool {
+    let digest = h.hash()
+    uint.U256.from_be_bytes(to32(digest[0..32])).le(target)
+}
+
+/// Tries nonces until the hash falls under the target. There is no known shortcut.
+pub fn mine(mut b: Block) {
+    let .Some(target) = target_of(b.header.bits) else { return }
+    while !b.header.meets(target) { b.header.nonce += 1 }
+}
+
+/// Tries at most `tries` nonces, so a node can mine and still answer its peers. True when solved.
+pub fn mine_some(mut b: Block, tries: u64) -> bool {
+    let .Some(target) = target_of(b.header.bits) else { return false }
+    for _ in 0..tries {
+        if b.header.meets(target) { return true }
+        b.header.nonce += 1
+    }
+    false
+}
+
+/// One hash that commits to every transaction, signatures included. Leaves and inner nodes are hashed
+/// with different tags and an odd node moves up unpaired, which avoids Bitcoin's CVE-2012-2459.
+pub fn merkle_root(txs: Vec<Tx>) -> [u8; 64] {
+    let row: Vec<[u8; 64]> = []
+    for t in txs { row.push(hash512("qbtc/leaf", t.encode(), "")) }
+    while row.len() > 1 {
+        let up: Vec<[u8; 64]> = []
+        let i: u64 = 0
+        while i + 1 < row.len() {
+            up.push(hash512("qbtc/node", row[i], row[i + 1]))
+            i += 2
+        }
+        if i < row.len() { up.push(row[i]) }
+        row = move up
+    }
+    if row.is_empty() { hash512("qbtc/empty", "", "") } else { row[0] }
+}
+
+pub fn Block.encode(b: Block) -> std.bytes.Bytes {
+    let out = b.header.encode()
+    out.push_u32_le(b.txs.len().to_u32())
+    for t in b.txs { out.push_bytes(t.encode()) }
+    out
+}
+
+/// Reads a block from untrusted bytes; `.None` unless they hold exactly one.
+pub fn Block.decode(raw: [u8]) -> Option<Block> {
+    let r = std.bytes.Reader.new(raw)
+    let header = read_header(mut r)?
+    let count = r.u32_le()?
+    let txs: Vec<Tx> = []
+    for _ in 0..count { txs.push(read_tx(mut r)?) }
+    if !r.is_empty() { return .None }
+    .Some(Block { header, txs })
+}
+
+/// The reward halves every `HALVING` blocks, which is the whole reason supply stops near 21 million.
+pub fn subsidy(height: u64) -> u64 {
+    let halvings: u64 = height / HALVING
+    if halvings >= 64 { 0 } else { (50 * COIN) >> halvings }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "qbtc"
+    version: "0.1.0"
+    entry: "qbtc.main"
+    deps: [Dep { name: "uint", source: .Blood }]
+    // Only to learn which address a caller comes from.
+    ffi: .Some { value: Ffi { symbols: ["getpeername"] } }
+}

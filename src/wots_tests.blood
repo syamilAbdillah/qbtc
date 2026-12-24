@@ -1,0 +1,91 @@
+namespace qbtc.wots
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+test "WOTS+ keys and signatures match the FIPS 205 reference byte for byte" {
+    for v in REF_VECTORS {
+        let sk = unhex(v.0)?
+        let pk = unhex(v.1)?
+        let msg = unhex(v.2)?
+        let public = public_key(sk, pk)
+        assert public.len() == PK_LEN
+        assert std.enc.hex_str(public) == "${v.1}${v.3}"
+        let sig = sign(sk, pk, msg)
+        assert sig.len() == SIG_LEN
+        assert std.enc.hex_str(std.crypto.sha256(sig)) == v.4
+        assert verify(public, msg, sig)
+    }
+}
+
+test "changing the message, the signature or the key breaks verification" {
+    let sk = unhex(REF_VECTORS[0].0)?
+    let pk = unhex(REF_VECTORS[0].1)?
+    let msg = unhex(REF_VECTORS[0].2)?
+    let public = public_key(sk, pk)
+    let sig = sign(sk, pk, msg)
+    assert verify(public, msg, sig)
+
+    let other = msg.clone()
+    other[0] = other[0] ^ 1
+    assert !verify(public, other, sig)
+
+    let other_key = public_key(unhex(REF_VECTORS[1].0)?, pk)
+    assert !verify(other_key, msg, sig)
+
+    let other_seed = public_key(sk, unhex(REF_VECTORS[1].1)?)
+    assert !verify(other_seed, msg, sig)
+
+    for at in 0..SIG_LEN {
+        if at % 89 == 0 || at >= SIG_LEN - 64 {
+            let bad = sig.clone()
+            bad[at] = bad[at] ^ 1
+            assert !verify(public, msg, bad)
+        }
+    }
+}
+
+test "short and malformed inputs are refused without trapping" {
+    let sk = unhex(REF_VECTORS[0].0)?
+    let pk = unhex(REF_VECTORS[0].1)?
+    let msg = unhex(REF_VECTORS[0].2)?
+    let public = public_key(sk, pk)
+    let sig = sign(sk, pk, msg)
+    assert !verify(public[0..PK_LEN - 1], msg, sig)
+    assert !verify(public, msg, sig[0..SIG_LEN - 1])
+    assert !verify(public, msg[0..31], sig)
+    assert !verify([], [], [])
+    let bad: Vec<u8> = []
+    for i in 0..SIG_LEN { bad.push(((i * 37) ^ 90).to_u8()) }
+    assert !verify(public, msg, bad)
+}
+
+/// Two signatures under one key reveal the bottom of every chain: one message of all zeros gives
+/// the message chains, one of all 0xff gives the checksum chains. From there anyone can walk to
+/// the node any other digest asks for. This is exactly why qbtc never reuses a WOTS+ key.
+test "reusing a key for two messages lets anyone forge a third" {
+    let sk = unhex(REF_VECTORS[0].0)?
+    let pk = unhex(REF_VECTORS[0].1)?
+    let public = public_key(sk, pk)
+    let zeros: [u8; 32] = [0; 32]
+    let ones: [u8; 32] = [255; 32]
+    let sig_zeros = sign(sk, pk, zeros)
+    let sig_ones = sign(sk, pk, ones)
+    assert verify(public, zeros, sig_zeros) && verify(public, ones, sig_ones)
+
+    // Forge a signature on a message nobody signed: "pay everything to Eve".
+    let target = std.crypto.sha256("pay everything to Eve")
+    let d = digits(target)
+    let forged: Vec<u8> = []
+    for i in 0..64 {
+        let at = i * 32
+        let node = to32(sig_zeros[at..at + 32])
+        forged.push_bytes(walk(mut node, 0, d[i], pk, i.to_u32()))
+    }
+    for i in 64..67 {
+        let at = i * 32
+        let node = to32(sig_ones[at..at + 32])
+        forged.push_bytes(walk(mut node, 0, d[i], pk, i.to_u32()))
+    }
+    assert forged.len() == SIG_LEN
+    assert verify(public, target, forged)
+}

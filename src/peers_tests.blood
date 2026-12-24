@@ -1,0 +1,97 @@
+namespace qbtc
+
+priv fn spot_at(s: str) -> Addr { parse_addr(s) ?? Addr { ip: 0, port: 0 } }
+
+test "one address gets four connections, everyone together 48" {
+    let g = Gate.new()
+    let a: u32 = spot_at("1.2.3.4:1").ip
+    let inbound: Vec<u32> = []
+    for _ in 0..4 {
+        assert g.admits(a, inbound, 0)
+        inbound.push(a)
+    }
+    assert !g.admits(a, inbound, 0) && g.admits(a + 1, inbound, 0)
+    while inbound.len() < 47 { inbound.push(a + 100 + inbound.len().to_u32()) }
+    assert g.admits(a + 1, inbound, 0)
+    inbound.push(a + 99)
+    assert !g.admits(a + 1, inbound, 0)
+}
+
+test "a ban lasts ten minutes and never hits this machine" {
+    let g = Gate.new()
+    let a: u32 = spot_at("1.2.3.4:1").ip
+    let home: u32 = spot_at("127.0.0.1:1").ip
+    g.ban(a, 100)
+    g.ban(home, 100)
+    assert !g.admits(a, [], 699) && g.admits(a, [], 700) && g.admits(a + 1, [], 100)
+    assert g.admits(home, [home, home, home, home, home], 100)
+    for n in 0..5000 { g.ban(a + n.to_u32(), 100) }
+    assert g.bans.len() == MAX_BANS && g.is_banned(a + 4999, 100)
+}
+
+test "addresses reach as far as they should" {
+    let cases: Vec<(str, Reach)> = [
+        ("127.0.0.1:1", .Machine), ("127.9.9.9:1", .Machine), ("10.0.0.1:1", .Private), ("172.15.0.1:1", .Public),
+        ("172.16.0.1:1", .Private), ("172.31.0.1:1", .Private), ("172.32.0.1:1", .Public), ("192.168.1.1:1", .Private),
+        ("192.169.1.1:1", .Public), ("169.254.1.1:1", .Private), ("100.64.0.1:1", .Private), ("100.128.0.1:1", .Public),
+        ("8.8.8.8:1", .Public), ("0.0.0.0:1", .Nowhere), ("224.0.0.1:1", .Nowhere), ("255.255.255.255:1", .Nowhere),
+    ]
+    for c in cases { assert reach_of(spot_at(c.0).ip) == c.1 }
+}
+
+test "a stranger can't fill the book or point it at our own network" {
+    let b = Book.new(7)
+    let far: u32 = spot_at("8.8.8.8:1").ip
+    assert !b.hear(spot_at("127.0.0.1:7000"), far) && !b.hear(spot_at("192.168.1.1:7000"), far) && !b.hear(spot_at("9.9.9.9:80"), far)
+    assert !b.hear(spot_at("0.0.0.0:7000"), 0)
+    assert b.hear(spot_at("9.9.9.9:7000"), far) && !b.hear(spot_at("9.9.9.9:7000"), far)
+    // A neighbour may name neighbours, and anyone further out.
+    assert b.hear(spot_at("192.168.1.1:7000"), spot_at("192.168.1.2:1").ip) && b.hear(spot_at("9.9.9.8:7000"), spot_at("192.168.1.2:1").ip)
+    for p in 0..20 { let _ = b.hear(Addr { ip: far, port: (7000 + p).to_u16() }, 0) }
+    let same: u64 = 0
+    for k in b.known { if k.addr.ip == far { same += 1 } }
+    assert same == MAX_PORTS
+    for n in 0..500 { let _ = b.hear(Addr { ip: 0x20000000 + n.to_u32(), port: 7000 }, far) }
+    let told: u64 = 0
+    for k in b.known { if k.source == far { told += 1 } }
+    assert told == MAX_TOLD
+    for n in 0..5000 { let _ = b.hear(Addr { ip: 0x30000000 + n.to_u32(), port: 7000 }, 0) }
+    assert b.known.len() == MAX_KNOWN
+}
+
+test "dialling spreads over networks and backs off" {
+    let b = Book.new(7)
+    let g = Gate.new()
+    assert b.hear(spot_at("8.8.1.1:7000"), 0) && b.hear(spot_at("8.8.2.2:7000"), 0)
+    // Same /16 as a connection we already have.
+    assert b.pick([], [spot_at("8.8.9.9:7000")], g, 0) is .None
+    assert b.pick([spot_at("8.8.1.1:7000")], [], g, 0) == .Some(spot_at("8.8.2.2:7000"))
+    g.ban(spot_at("8.8.2.2:1").ip, 0)
+    assert b.pick([], [], g, 0) == .Some(spot_at("8.8.1.1:7000"))
+    b.miss(spot_at("8.8.1.1:7000"), 0)
+    assert b.pick([], [], g, 59) is .None && b.pick([], [], g, 60) is .Some(_)
+    b.miss(spot_at("8.8.1.1:7000"), 60)
+    b.miss(spot_at("8.8.1.1:7000"), 180)
+    assert b.known.len() == 1
+    // On one home network, neighbours are fine.
+    assert b.hear(spot_at("192.168.1.5:7000"), 0)
+    assert b.pick([], [spot_at("192.168.1.6:7000")], g, 0) == .Some(spot_at("192.168.1.5:7000"))
+    b.is_me(spot_at("192.168.1.5:7000"))
+    assert !b.hear(spot_at("192.168.1.5:7000"), 0) && b.pick([], [], g, 0) is .None
+}
+
+test "only nodes that answered are passed on or kept, and never the wrong way" {
+    let b = Book.new(7)
+    assert b.hear(spot_at("9.9.9.9:7000"), 0)
+    b.meet(spot_at("8.8.8.8:7000"))
+    b.meet(spot_at("192.168.1.1:7000"))
+    b.meet(spot_at("127.0.0.1:7000"))
+    assert b.tell(spot_at("5.5.5.5:1").ip, 100) == [spot_at("8.8.8.8:7000")]
+    assert b.tell(spot_at("192.168.1.2:1").ip, 100).len() == 2 && b.tell(spot_at("127.0.0.1:1").ip, 100).len() == 3
+    assert b.tell(spot_at("127.0.0.1:1").ip, 2).len() == 2
+    let c = Book.new(8)
+    for line in b.save_text().lines() { if parse_addr(line) is .Some(a) { c.restore(a) } }
+    assert c.known.len() == 3 && c.save_text() == b.save_text()
+    // Known from before, but not seen alive yet.
+    assert c.tell(spot_at("127.0.0.1:1").ip, 100).len() == 0
+}

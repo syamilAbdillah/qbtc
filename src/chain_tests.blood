@@ -1,0 +1,455 @@
+namespace qbtc
+
+priv const FAR: u64 = GENESIS_TIME + 100000000
+
+priv fn key(name: str) -> mldsa.SecretKey { mldsa.keygen87(std.crypto.sha256(name)) }
+
+/// Signs every input of `t` as ML-DSA-44 with one key.
+priv fn sign_mldsa(mut t: Tx, sk: mldsa.SecretKey, rnd: [u8]) requires rnd.len == 32 {
+    let msg = t.sighash()
+    let sig = mldsa.sign(sk, msg, rnd)
+    for n in 0..t.inputs.len() { t.sign_input(n, SCHEME_MLDSA87, sk.public, sig) }
+}
+
+/// Mines one on-schedule block for `owner` on `c`'s tip.
+priv fn grow(mut c: Chain, owner: [u8; 64]) fails { Invalid } {
+    let b = c.template(owner, GENESIS_TIME + (c.height() + 1) * SPACING)
+    mine(mut b)
+    let _ = c.accept(move b, FAR)?
+}
+
+/// Re-commits to changed transactions and mines, so only the rule under test can fail.
+priv fn seal(mut b: Block) {
+    b.header.merkle = merkle_root(b.txs)
+    mine(mut b)
+}
+
+/// Why `c` refuses `b`, after checking that the refusal left no trace.
+priv fn refusal(mut c: Chain, b: Block) -> str {
+    let tip = c.tip_hash()
+    let coins: u64 = c.coins.len()
+    let supply: u64 = c.supply()
+    let why: str = try { "accepted as ${describe(c.accept(b.clone(), FAR)?)}" } catch { Invalid { why } => why }
+    if c.tip_hash() != tip || c.coins.len() != coins || c.supply() != supply { return "state changed: $why" }
+    why
+}
+
+/// A chain where `alice` has mined five blocks.
+priv fn funded(alice: mldsa.SecretKey) -> Chain fails { Invalid } {
+    let c = Chain.new()
+    for _ in 0..5 { grow(mut c, owner_of(SCHEME_MLDSA87, alice.public))? }
+    c
+}
+
+priv fn pay(c: Chain, from: mldsa.SecretKey, to: [u8; 64], amount: u64) -> Tx fails { Invalid } {
+    let owner = owner_of(SCHEME_MLDSA87, from.public)
+    let t = c.payment([Account { owner, scheme: SCHEME_MLDSA87 }], to, owner, amount, 1)?
+    sign_mldsa(mut t, from, std.crypto.sha256("rnd"))
+    t
+}
+
+test "a payment moves coins and the miner collects the fee" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let miner = owner_of(SCHEME_MLDSA87, key("miner").public)
+    let c = funded(alice)?
+    let t = pay(c, alice, bob, 70 * COIN)?
+    let fee: u64 = 2 * 50 * COIN - 70 * COIN - t.outputs[1].value
+    c.submit(move t)?
+    grow(mut c, miner)?
+    assert c.balance(bob).0 == 70 * COIN
+    assert c.balance(miner).1 == 50 * COIN + fee
+    assert c.supply() == 6 * 50 * COIN
+    assert c.pending().len() == 0
+}
+
+test "theft, inflation and double spends are refused" {
+    let alice = key("alice")
+    let eve = key("eve")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let c = funded(alice)?
+    let good = pay(c, alice, bob, COIN)?
+    let base = c.template(bob, GENESIS_TIME + 60)
+
+    let b = base.clone()
+    b.txs.push(good.clone())
+    b.txs[1].outputs[0].owner = owner_of(SCHEME_MLDSA87, eve.public)
+    seal(mut b)
+    assert refusal(mut c, b) == "bad signature"
+
+    b = base.clone()
+    b.txs.push(good.clone())
+    sign_mldsa(mut b.txs[1], eve, std.crypto.sha256("rnd"))
+    seal(mut b)
+    assert refusal(mut c, b) == "public key doesn't own the coin"
+
+    b = base.clone()
+    b.txs.push(good.clone())
+    b.txs.push(pay(c, alice, owner_of(SCHEME_MLDSA87, eve.public), 2 * COIN)?)
+    seal(mut b)
+    assert refusal(mut c, b) == "coin doesn't exist or is already spent"
+
+    b = base.clone()
+    b.txs.push(good.clone())
+    b.txs[1].outputs[0].value = 60 * COIN
+    sign_mldsa(mut b.txs[1], alice, std.crypto.sha256("rnd"))
+    seal(mut b)
+    assert refusal(mut c, b) == "spends more than its inputs hold"
+
+    b = base.clone()
+    b.txs.push(good.clone())
+    b.txs[1].outputs[0].value = std.u64.MAX
+    seal(mut b)
+    assert refusal(mut c, b) == "output value out of range"
+
+    b = base.clone()
+    b.txs[0].outputs[0].value += 1
+    seal(mut b)
+    assert refusal(mut c, b) == "coinbase mints more than the reward plus fees"
+
+    b = base.clone()
+    b.txs.push(base.txs[0].clone())
+    seal(mut b)
+    assert refusal(mut c, b) == "more than one coinbase"
+
+    // Replaying a confirmed payment must not erase the coins it made.
+    c.submit(good.clone())?
+    grow(mut c, bob)?
+    b = c.template(bob, GENESIS_TIME + 70)
+    b.txs.push(good.clone())
+    seal(mut b)
+    assert refusal(mut c, b) == "coin doesn't exist or is already spent"
+    assert c.balance(bob).0 == COIN
+}
+
+test "bad headers are refused" {
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let c = funded(key("alice"))?
+    let base = c.template(bob, GENESIS_TIME + 60)
+
+    let b = base.clone()
+    b.header.merkle[0] = b.header.merkle[0] ^ 1
+    mine(mut b)
+    assert refusal(mut c, b) == "merkle root doesn't match"
+
+    b = base.clone()
+    let .Some(target) = target_of(b.header.bits) else { return }
+    while b.header.meets(target) { b.header.nonce += 1 }
+    assert refusal(mut c, b) == "not enough proof of work"
+
+    b = base.clone()
+    b.header.bits = b.header.bits - 1
+    mine(mut b)
+    assert refusal(mut c, b) == "wrong difficulty"
+
+    b = base.clone()
+    b.header.time = GENESIS_TIME
+    mine(mut b)
+    assert refusal(mut c, b) == "timestamp too old"
+
+    b = base.clone()
+    b.header.time = FAR + 7201
+    mine(mut b)
+    assert refusal(mut c, b) == "timestamp too far in the future"
+
+    b = base.clone()
+    b.header.prev[0] = b.header.prev[0] ^ 1
+    mine(mut b)
+    assert refusal(mut c, b) == "previous block is unknown"
+}
+
+test "block rewards are locked until buried" {
+    let alice = key("alice")
+    let c = Chain.new()
+    grow(mut c, owner_of(SCHEME_MLDSA87, alice.public))?
+    assert c.balance(owner_of(SCHEME_MLDSA87, alice.public)).0 == 0
+    let t = Tx { height: 0, inputs: [TxIn { prev: OutPoint { txid: c.block_at(1).txs[0].id(), index: 0 }, scheme: SCHEME_MLDSA87, public: [], sig: [] }], outputs: [TxOut { value: COIN, owner: owner_of(SCHEME_MLDSA87, alice.public) }] }
+    sign_mldsa(mut t, alice, std.crypto.sha256("rnd"))
+    let why: str = try { c.submit(t.clone())?; "accepted" } catch { Invalid { why } => why }
+    assert why == "block reward isn't mature yet"
+    for _ in 0..2 { grow(mut c, owner_of(SCHEME_MLDSA87, alice.public))? }
+    let accepted: str = try { c.submit(move t)?; "accepted" } catch { Invalid { why } => why }
+    assert accepted == "accepted"
+}
+
+test "the branch with more work wins and undoes a payment" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let public = funded(alice)?
+    let secret = funded(alice)?
+    assert public.tip_hash() == secret.tip_hash()
+
+    public.submit(pay(public, alice, bob, COIN)?)?
+    grow(mut public, bob)?
+    assert public.balance(bob).0 == COIN
+
+    // Alice secretly mines a longer branch that spends the same coin back to herself.
+    secret.submit(pay(secret, alice, owner_of(SCHEME_MLDSA87, alice.public), 2 * COIN)?)?
+    for _ in 0..2 { grow(mut secret, owner_of(SCHEME_MLDSA87, alice.public))? }
+    assert public.accept(secret.block_at(6).to_owned(), FAR)? == Accepted.Side
+    assert public.balance(bob).0 == COIN
+    assert public.accept(secret.block_at(7).to_owned(), FAR)? == Accepted.Reorg { dropped: 1 }
+    assert public.tip_hash() == secret.tip_hash()
+    assert public.balance(bob).0 == 0
+    assert public.supply() == secret.supply() && public.coins.len() == secret.coins.len()
+    // Bob's payment conflicts with the new history, so it can't come back.
+    assert public.pending().len() == 0
+}
+
+test "an undone payment returns to the mempool" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let a = funded(alice)?
+    let b = funded(alice)?
+    a.submit(pay(a, alice, bob, COIN)?)?
+    grow(mut a, bob)?
+    for _ in 0..2 { grow(mut b, bob)? }
+    let _ = a.accept(b.block_at(6).to_owned(), FAR)?
+    let _ = a.accept(b.block_at(7).to_owned(), FAR)?
+    assert a.tip_hash() == b.tip_hash()
+    assert a.pending().len() == 1
+}
+
+test "a heavier branch that breaks a rule can't displace ours" {
+    let alice = key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let ours = funded(alice)?
+    let theirs = funded(alice)?
+    ours.submit(pay(ours, alice, bob, COIN)?)?
+    grow(mut ours, bob)?
+    let first = theirs.template(bob, GENESIS_TIME + 61)
+    first.txs[0].outputs[0].value = 1000 * COIN
+    seal(mut first)
+    // One block ties, so it's stored unchecked on the side; the next makes the branch heavier.
+    assert ours.accept(first.clone(), FAR)? == Accepted.Side
+    let second = first.clone()
+    second.header.prev = first.header.hash()
+    second.header.time += 10
+    second.txs[0].height = 7
+    second.txs[0].outputs[0].value = 50 * COIN
+    seal(mut second)
+    assert refusal(mut ours, second) == "coinbase mints more than the reward plus fees"
+    assert ours.balance(bob).0 == COIN
+    let third = second.clone()
+    third.header.prev = second.header.hash()
+    seal(mut third)
+    assert refusal(mut ours, third) == "builds on an invalid block"
+    grow(mut ours, bob)?
+}
+
+test "difficulty follows the block rate" {
+    let owner = owner_of(SCHEME_MLDSA87, key("alice").public)
+    let c = Chain.new()
+    let clock: u64 = GENESIS_TIME
+    let bits: Vec<u32> = []
+    for h in 1..=40 {
+        // Ten times too fast up to height 30, then ten times too slow.
+        clock += if h <= 30 { 1 } else { 100 }
+        let b = c.template(owner, clock)
+        mine(mut b)
+        let _ = c.accept(move b, FAR)?
+        if h % 10 == 0 { bits.push(c.block_at(h).header.bits) }
+    }
+    let targets: Vec<uint.U256> = []
+    for b in bits { if target_of(b) is .Some(t) { targets.push(t) } }
+    assert targets.len() == 4
+    assert targets[1].lt(targets[0]) && targets[2].lt(targets[1])
+    let next = c.template(owner, clock + 100)
+    let slower = false
+    for _ in 0..10 {
+        let b = c.template(owner, clock + 100)
+        clock += 100
+        mine(mut b)
+        let _ = c.accept(move b, FAR)?
+    }
+    if target_of(c.block_at(50).header.bits) is .Some(t) { slower = t.gt(targets[3]) }
+    assert slower && next.header.bits != 0
+}
+
+test "compact targets, rewards and amounts" {
+    assert target_of(EASIEST_BITS) is .Some(_)
+    if target_of(EASIEST_BITS) is .Some(t) {
+        assert bits_of(t) == EASIEST_BITS
+        assert work_of(t).low_u64() == 4096
+    }
+    // Bitcoin's own encoding of its genesis difficulty.
+    if target_of(0x1d00ffff) is .Some(t) { assert bits_of(t) == 0x1d00ffff && work_of(t).low_u64() == 0x100010001 }
+    assert target_of(0x1f800000) is .None && target_of(0x20ffffff) is .None && target_of(0x1f000000) is .None
+    let total: u64 = 0
+    for era in 0..70 { total += HALVING * subsidy(era * HALVING) }
+    assert total == 2099999997690000 && total < MAX_MONEY
+    assert parse_amount("1.5")? == 150000000 && parse_amount("0.00000001")? == 1
+    assert show_amount(150000000) == "1.50000000"
+    for bad in ["", ".", "1.", ".5", "-1", "1.123456789", "1e5", "1.2.3", "999999999"] {
+        assert (try parse_amount(bad)) is .Err(_)
+    }
+}
+
+test "addresses name their scheme and catch typos" {
+    let owner = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let good: str = address_of(SCHEME_MLDSA87, owner)
+    assert good.len() == 141
+    let parsed = parse_address(good)?
+    assert parsed.0 == SCHEME_MLDSA87 && parsed.1 == owner
+    let legacy: str = address_of(SCHEME_MLDSA, owner)
+    assert parse_address(legacy)? == (SCHEME_MLDSA, owner)
+    let one_time: str = address_of(SCHEME_WOTS, owner)
+    assert parse_address(one_time)? == (SCHEME_WOTS, owner)
+    assert good != one_time && good != legacy && legacy != one_time
+    // Flipping a digit, changing the scheme byte or naming an unknown scheme is refused.
+    assert (try parse_address(good.replace(good[10..11], if good[10..11] == "0" { "1" } else { "0" }))) is .Err(_)
+    assert (try parse_address("qb1")) is .Err(_)
+    assert (try parse_address(good.replace(good[3..5], "02"))) is .Err(_)
+    assert (try parse_address(good.replace(good[3..5], "7f"))) is .Err(_)
+}
+
+test "blocks survive encoding, and damaged ones never trap" {
+    let alice = key("alice")
+    let c = funded(alice)?
+    c.submit(pay(c, alice, owner_of(SCHEME_MLDSA87, alice.public), COIN)?)?
+    grow(mut c, owner_of(SCHEME_MLDSA87, alice.public))?
+    let raw = c.block_at(6).encode()
+    let .Some(back) = Block.decode(raw) else {
+        assert false
+        return
+    }
+    assert back.header.hash() == c.tip_hash() && merkle_root(back.txs) == back.header.merkle
+    for cut in 0..raw.len() { if cut % 13 == 0 { assert Block.decode(raw.view_of()[0..cut]) is .None } }
+    for i in 0..300 {
+        let bad: Vec<u8> = raw.view_of().to_vec()
+        bad[i % bad.len()] = bad[i % bad.len()] ^ 255
+        if Block.decode(bad) is .Some(b) { assert refusal(mut c, b) != "accepted as extends our chain" }
+    }
+}
+
+/// A WOTS+ key pair derived from a name, and the owner hash its public key hashes to.
+priv fn wots_key(name: str) -> ([u8; 32], [u8; 32], [u8; 64]) {
+    let sk = std.crypto.sha256("wots sk $name")
+    let pk = std.crypto.sha256("wots pk $name")
+    (sk, pk, owner_of(SCHEME_WOTS, wots.public_key(sk, pk)))
+}
+
+/// A payment from a single WOTS+ owner, signed with its one-time key.
+priv fn wots_pay(c: Chain, sk: [u8], pk: [u8], from: [u8; 64], to: [u8; 64], amount: u64) -> Tx fails { Invalid } {
+    let t = c.payment([Account { owner: from, scheme: SCHEME_WOTS }], to, from, amount, 1)?
+    let msg = t.sighash()
+    let public = wots.public_key(sk, pk)
+    let sig = wots.sign(sk, pk, wots_digest(msg))
+    for n in 0..t.inputs.len() { t.sign_input(n, SCHEME_WOTS, public, sig) }
+    t
+}
+
+test "a one-time WOTS+ key pays once and forgeries are refused" {
+    let (sk, pk, owner) = wots_key("alice")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let miner = owner_of(SCHEME_MLDSA87, key("miner").public)
+    // The same public key hashes to different owners under different schemes.
+    assert owner != owner_of(SCHEME_MLDSA87, wots.public_key(sk, pk))
+
+    let c = Chain.new()
+    for _ in 0..3 { grow(mut c, owner)? }
+    let t = c.payment([Account { owner, scheme: SCHEME_WOTS }], bob, owner, 30 * COIN, 1)?
+
+    // Unsigned inputs carry empty keys and signatures, which the node refuses.
+    let why: str = try { c.submit(t.clone())?; "accepted" } catch { Invalid { why } => why }
+    assert why == "wrong key or signature size for the scheme"
+
+    // A signature made over different outputs doesn't verify.
+    let msg = t.sighash()
+    let public = wots.public_key(sk, pk)
+    let sig = wots.sign(sk, pk, wots_digest(msg))
+    let bad = t.clone()
+    bad.outputs[0].value = 31 * COIN
+    for n in 0..bad.inputs.len() { bad.sign_input(n, SCHEME_WOTS, public, sig) }
+    let why2: str = try { c.submit(bad)?; "accepted" } catch { Invalid { why } => why }
+    assert why2 == "bad signature"
+
+    // The real payment is accepted, mined, and pays Bob.
+    let good = t.clone()
+    for n in 0..good.inputs.len() { good.sign_input(n, SCHEME_WOTS, public, sig) }
+    c.submit(good.clone())?
+    grow(mut c, miner)?
+    assert c.balance(bob).0 == 30 * COIN
+    assert c.supply() == 4 * 50 * COIN
+
+    // Blocks carrying the WOTS+ input survive encoding and re-validation.
+    let raw = c.block_at(4).encode()
+    let .Some(back) = Block.decode(raw) else { assert false; return }
+    assert back.header.hash() == c.block_at(4).header.hash()
+    assert back.txs[1].inputs[0].scheme == SCHEME_WOTS && back.txs[1].inputs[0].sig.len() == wots.SIG_LEN
+}
+
+test "a WOTS+ signature can't be replayed under another scheme or coin" {
+    let (sk, pk, owner) = wots_key("carol")
+    let (sk2, pk2, owner2) = wots_key("dave")
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let c = Chain.new()
+    for _ in 0..3 { grow(mut c, owner)? }
+    let t = wots_pay(c, sk, pk, owner, bob, 10 * COIN)?
+
+    // Claiming the ML-DSA scheme with a WOTS+ key doesn't fit the scheme's sizes.
+    let wrong = t.clone()
+    for n in 0..wrong.inputs.len() { wrong.sign_input(n, SCHEME_MLDSA87, wots.public_key(sk, pk), wots.sign(sk, pk, wots_digest(t.sighash()))) }
+    let why: str = try { c.submit(wrong)?; "accepted" } catch { Invalid { why } => why }
+    assert why == "wrong key or signature size for the scheme"
+
+    // A different WOTS+ key with a valid signature on the same digest doesn't own the coin.
+    let thief = t.clone()
+    for n in 0..thief.inputs.len() { thief.sign_input(n, SCHEME_WOTS, wots.public_key(sk2, pk2), wots.sign(sk2, pk2, wots_digest(t.sighash()))) }
+    let why2: str = try { c.submit(thief)?; "accepted" } catch { Invalid { why } => why }
+    assert why2 == "public key doesn't own the coin"
+
+    // Once the coin is spent, replaying the same transaction fails as a double spend.
+    let replay = t.clone()
+    c.submit(move t)?
+    grow(mut c, bob)?
+    let why3: str = try { c.submit(replay)?; "accepted" } catch { Invalid { why } => why }
+    assert why3 == "coin doesn't exist or is already spent"
+    assert c.balance(bob).0 == 10 * COIN && c.balance(bob).1 >= 50 * COIN && c.balance(bob).1 < 51 * COIN
+}
+
+test "SHA-512 commits to everything, and ML-DSA-44 stays spendable as scheme 01" {
+    // FIPS 180-4 SHA-512 of the empty string.
+    assert std.enc.hex_str(hash512("", "", "")) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    let alice44 = mldsa.keygen(std.crypto.sha256("legacy alice"))
+    let owner = owner_of(SCHEME_MLDSA, alice44.public)
+    let bob = owner_of(SCHEME_MLDSA87, key("bob").public)
+    let c = Chain.new()
+    for _ in 0..3 { grow(mut c, owner)? }
+    assert c.tip_hash().len() == 64 && c.block_at(c.height()).header.merkle.len() == 64
+
+    let t = c.payment([Account { owner, scheme: SCHEME_MLDSA }], bob, owner, 10 * COIN, 1)?
+    let msg = t.sighash()
+    assert msg.len() == 64 && t.id().len() == 64
+    let sig = mldsa.sign(alice44, msg, std.crypto.sha256("rnd"))
+
+    // An ML-DSA-44 key and signature can't pretend to be ML-DSA-87 (scheme 03).
+    let wrong = t.clone()
+    for n in 0..wrong.inputs.len() { wrong.sign_input(n, SCHEME_MLDSA87, alice44.public, sig) }
+    let why: str = try { c.submit(wrong)?; "accepted" } catch { Invalid { why } => why }
+    assert why == "wrong key or signature size for the scheme"
+
+    // As scheme 01 it signs the 64-byte digest and the coin moves.
+    for n in 0..t.inputs.len() { t.sign_input(n, SCHEME_MLDSA, alice44.public, sig) }
+    c.submit(move t)?
+    grow(mut c, bob)?
+    assert c.balance(bob).0 == 10 * COIN
+}
+
+test "retargeting spans the whole window and the median eleven blocks" {
+    let hard: u32 = 0x1e0fffff
+    let recent: Vec<Header> = []
+    // Only the first and the last time matter for the difficulty: 200 seconds instead of 100.
+    for t in [1000u64, 1700, 1650, 1600, 1550, 1500, 1450, 1400, 1350, 1300, 1200] {
+        recent.push(Header { prev: ZERO64, merkle: ZERO64, time: t, bits: hard, nonce: 0 })
+    }
+    let .Some(old) = target_of(hard) else {
+        assert false
+        return
+    }
+    assert next_bits(recent, 19) == bits_of(old.wrapping_mul_u64(2))
+    assert next_bits(recent, 18) == hard && next_bits(recent, 20) == hard
+    assert median_time(recent) == 1450
+    // The very first window has no block before it.
+    assert next_bits(recent[0..10].to_vec(), 9) == bits_of(old.wrapping_mul_u64(300).div(uint.U256.from_u64(90)) ?? old)
+}

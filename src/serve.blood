@@ -1,0 +1,510 @@
+/// `qbtc DIR serve`: a node that stays up. One thread runs everything in turns: sockets, a slice of
+/// mining, and once a second the disk and the clocks.
+namespace qbtc
+
+/// Hashes between two looks at the sockets, a few milliseconds' worth.
+priv const MINE_SLICE: u64 = 10000
+priv const LISTENER: u64 = 0
+priv const READ_BYTES: u64 = 262144
+priv const DIAL_SECONDS: u64 = 10
+priv const MAX_RETRY_SECONDS: u64 = 60
+/// Time to agree on keys.
+priv const HANDSHAKE_SECONDS: u64 = 10
+/// Before an address from the book is dialled again.
+priv const REST_SECONDS: u64 = 30
+/// New connections started from the book in one second.
+priv const DIALS_PER_SECOND: u64 = 3
+
+pub struct ServeOptions {
+    pub listen: Addr
+    pub mining: bool
+    /// Only talk to `peers` and whoever calls; don't look for more.
+    pub fixed: bool
+    pub peers: Vec<Addr>
+}
+
+/// An open socket. Its id is also its poll token and its peer's id in the hub, and is never reused. The
+/// hub only learns of it once both sides have agreed on keys.
+priv struct Link {
+    id: u64
+    fd: i32
+    label: str
+    /// What we dialled, or where the caller came from.
+    addr: Addr
+    outbound: bool
+    /// Still dialling.
+    dialling: bool
+    since: u64
+    /// Which configured peer this is, if we dialled it as such.
+    dial: Option<u64>
+    secure: Secure
+    /// Encrypted bytes on their way out, and how many of them have left.
+    wire: std.bytes.Bytes
+    sent: u64
+    /// Whether the poll also reports room to write.
+    writing: bool
+}
+
+/// A peer from the command line, redialled for as long as we run.
+@derive(Copy)
+priv struct Dial { addr: Addr, linked: bool, next: u64, wait: u64 }
+
+/// How a file looked when we last read or wrote it, to notice other commands changing it.
+@derive(Copy, Eq)
+priv struct Mark { len: u64, modified: std.time.Timestamp, inode: u64 }
+
+priv struct Server {
+    hub: Hub
+    gate: Gate
+    links: Vec<Link>
+    dials: Vec<Dial>
+    poll: std.sys.Poller
+    next_id: u64
+    dir: str
+    marks: [Option<Mark>; 2]
+    /// The hub's version that's on disk.
+    saved: u64
+    /// The address book's version that's on disk.
+    saved_book: u64
+}
+
+/// `7000` means `127.0.0.1:7000`: reaching other machines takes a deliberate address.
+priv fn parse_endpoint(s: str) -> Addr fails { Invalid } {
+    let full: str = if s.contains(":") { s.clone() } else { "127.0.0.1:$s" }
+    match parse_addr(full) {
+        .Some(a) => a,
+        .None => fail Invalid { why: "expected PORT or IP:PORT, got $s" },
+    }
+}
+
+/// `serve [IP:]PORT [--mine] [--fixed] [PEER...]`
+pub fn parse_serve(args: Vec<str>) -> ServeOptions fails { Invalid } {
+    if args.len() < 3 { fail Invalid { why: "serve needs a port" } }
+    let listen = parse_endpoint(args[2])?
+    let mining = false
+    let fixed = false
+    let peers: Vec<Addr> = []
+    for n in 3..args.len() {
+        if args[n] == "--mine" { mining = true } else if args[n] == "--fixed" { fixed = true } else { peers.push(parse_endpoint(args[n])?) }
+    }
+    ServeOptions { listen, mining, fixed, peers }
+}
+
+priv fn socket_addr(a: Addr) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(a.ip), a.port) }
+
+priv fn mono() -> u64 { std.perf.now_ns() / 1000000000 }
+
+// ---- Sockets ----
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Whether the call merely had nothing to do yet.
+priv fn is_wait(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Starts watching a socket and, if we dialled it, begins the handshake. `.None` if that's impossible.
+priv fn Server.add_link(mut s: Server, fd: i32, addr: Addr, outbound: bool, dialling: bool, dial: Option<u64>) -> Option<u64> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Random
+} fails { Invalid } {
+    let id: u64 = s.next_id
+    s.next_id += 1
+    let interest = if dialling { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let ok: bool = try {
+        std.sys.Poll.register(mut s.poll, fd, std.sys.Token { raw: id }, interest)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        close_raw(fd)
+        return .None
+    }
+    let wire = std.bytes.Bytes.new()
+    let random: Vec<u8> = random32()?
+    let secure = if outbound {
+        for b in random32()? { random.push(b) }
+        Secure.dial(random, mut wire)
+    } else {
+        Secure.answer(random)
+    }
+    let label: str = if outbound { addr.text() } else { "#$id" }
+    s.links.push(Link { id, fd, label, addr, outbound, dialling, since: mono(), dial, secure, wire, sent: 0, writing: dialling })
+    .Some(id)
+}
+
+priv fn Server.find(s: Server, id: u64) -> Option<u64> {
+    for n in 0..s.links.len() { if s.links[n].id == id { return .Some(n) } }
+    .None
+}
+
+/// Closes a link. If we dialled it, the next try waits, longer after each failure. An address that
+/// broke the rules is turned away for a while.
+priv fn Server.drop_link(mut s: Server, id: u64, why: str, offence: bool) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(n) = s.find(id) else { return }
+    let fd: i32 = s.links[n].fd
+    let addr = s.links[n].addr
+    if !why.is_empty() { s.hub.log.push("peer ${s.links[n].label} $why; disconnected") }
+    if offence { s.gate.ban(addr.ip, mono()) }
+    if s.links[n].outbound {
+        let met: bool = if s.hub.find(id) is .Some(p) { s.hub.peers[p].ready } else { false }
+        if met { s.hub.book.rest(addr, mono() + REST_SECONDS) } else { s.hub.book.miss(addr, mono()) }
+    }
+    if s.links[n].dial is .Some(d) {
+        s.dials[d].linked = false
+        s.dials[d].next = mono() + s.dials[d].wait
+        s.dials[d].wait = std.num.min(s.dials[d].wait * 2, MAX_RETRY_SECONDS)
+    }
+    s.hub.leave(id)
+    std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+    close_raw(fd)
+    s.links.retain { l => l.id != id }
+}
+
+priv fn Server.accept_all(mut s: Server, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.os.Libc } fails { Invalid } {
+    loop {
+        let next: Option<(i32, u32)> = try {
+            let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+            // 0 is nobody's address; such a caller has already left.
+            let ip: u32 = std.os.peer_addr(fd) catch { std.os.Errno { .. } => 0 }
+            .Some((std.os.into_raw(move fd), ip))
+        } catch { std.sys.IoError { .. } => .None }
+        let .Some(got) = next else { break }
+        let inbound: Vec<u32> = [l.addr.ip for l in s.links if !l.outbound]
+        if got.1 == 0 || s.links.len() >= MAX_LINKS || !s.gate.admits(got.1, inbound, mono()) {
+            close_raw(got.0)
+        } else {
+            let _ = s.add_link(got.0, Addr { ip: got.1, port: 0 }, false, false, .None)?
+        }
+        continue()
+    }
+}
+
+/// Starts one connection. False if it failed at once.
+priv fn Server.dial(mut s: Server, addr: Addr, dial: Option<u64>) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid } {
+    let started: Option<(i32, bool)> = try {
+        match std.sys.Net.connect_start(socket_addr(addr))? {
+            .Connected(fd) => .Some((std.os.into_raw(move fd), false)),
+            .InProgress(fd) => .Some((std.os.into_raw(move fd), true)),
+        }
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(pair) = started else { return false }
+    s.add_link(pair.0, addr, true, pair.1, dial)? is .Some(_)
+}
+
+/// Dials the configured peers that are due, then fills up from the address book.
+priv fn Server.dial_all(mut s: Server, fixed: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid } {
+    let at: u64 = mono()
+    for d in 0..s.dials.len() {
+        let addr = s.dials[d].addr
+        if s.dials[d].linked || at < s.dials[d].next || s.links.len() >= MAX_LINKS { continue() }
+        // It may have called us, or the book got there first.
+        if s.hub.is_linked(addr) || s.gate.is_banned(addr.ip, at) { continue() }
+        if s.dial(addr, .Some(d))? {
+            s.dials[d].linked = true
+        } else {
+            s.dials[d].next = at + s.dials[d].wait
+            s.dials[d].wait = std.num.min(s.dials[d].wait * 2, MAX_RETRY_SECONDS)
+        }
+    }
+    let outbound: Vec<Addr> = [l.addr for l in s.links if l.outbound]
+    s.hub.seeking = !fixed && outbound.len() < OUTBOUND
+    if fixed { return }
+    let linked: Vec<Addr> = [p.addr for p in s.hub.peers]
+    for a in outbound { linked.push(a) }
+    // Those are dialled on their own schedule.
+    for d in s.dials { linked.push(d.addr) }
+    for _ in 0..DIALS_PER_SECOND {
+        if outbound.len() >= OUTBOUND || s.links.len() >= MAX_LINKS { break }
+        let .Some(addr) = s.hub.book.pick(linked, outbound, s.gate, at) else { break }
+        linked.push(addr)
+        if s.dial(addr, .None)? { outbound.push(addr) } else { s.hub.book.miss(addr, at) }
+    }
+}
+
+priv fn Server.finish_dial(mut s: Server, n: u64) needs { std.sys.Poll, std.sys.Net } {
+    let f = std.os.from_raw(s.links[n].fd)
+    let ok: bool = try {
+        std.sys.Net.connect_finish(f)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    if !ok {
+        s.drop_link(s.links[n].id, "", false)
+        return
+    }
+    s.links[n].dialling = false
+    s.links[n].since = mono()
+}
+
+/// Reads once. The poll reports the socket again while more is waiting, so one busy peer can't
+/// starve the others.
+priv fn Server.read_link(mut s: Server, id: u64) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(n) = s.find(id) else { return }
+    let f = std.os.from_raw(s.links[n].fd)
+    let data = std.bytes.Bytes.new()
+    let state: str = try {
+        if std.sys.Net.recv_upto(f, mut data, READ_BYTES)? == 0 { "closed the connection" } else { "" }
+    } catch { e => if is_wait(e) { "" } else { "lost the connection" } }
+    let _ = std.os.into_raw(move f)
+    if data.len() > 0 {
+        let plain = std.bytes.Bytes.new()
+        let was: bool = s.links[n].secure.ready()
+        let why: str = s.links[n].secure.receive(data, mut plain, mut s.links[n].wire)
+        if !was && s.links[n].secure.ready() { s.hub.join(id, s.links[n].label, s.links[n].addr, s.links[n].outbound) }
+        if plain.len() > 0 { s.hub.receive(id, plain) }
+        if why.len() > 0 {
+            // Damage on the way isn't the peer's doing; another protocol is.
+            s.drop_link(id, why, !was)
+            return
+        }
+    }
+    if state.len() > 0 {
+        // What it sent last still counts against it.
+        let offence: bool = if s.hub.find(id) is .Some(p) { s.hub.peers[p].offence } else { false }
+        let known: bool = s.links[n].secure.ready()
+        s.drop_link(id, if known { state } else { "" }, offence)
+    }
+}
+
+/// Encrypts the peer's outbox and writes as much as the socket takes; the poll reports when there's
+/// room for the rest.
+priv fn Server.write_link(mut s: Server, id: u64) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(n) = s.find(id) else { return }
+    if s.links[n].wire.is_empty() {
+        if s.hub.find(id) is .Some(p) {
+            if s.hub.peers[p].outbox.len() > 0 {
+                s.links[n].secure.seal(s.hub.peers[p].outbox, mut s.links[n].wire)
+                s.hub.peers[p].outbox.clear()
+                // Room again for blocks it's still waiting for.
+                s.hub.fill(p)
+            }
+        }
+    }
+    let f = std.os.from_raw(s.links[n].fd)
+    let failed = false
+    while !failed && s.links[n].sent < s.links[n].wire.len() {
+        let wrote: Option<u64> = try {
+            .Some(std.sys.Net.send_from(f, s.links[n].wire, s.links[n].sent)?)
+        } catch { e => {
+            if !is_wait(e) { failed = true }
+            .None
+        } }
+        let .Some(w) = wrote else { break }
+        s.links[n].sent += w
+    }
+    let _ = std.os.into_raw(move f)
+    if failed {
+        s.drop_link(id, if s.links[n].secure.ready() { "lost the connection" } else { "" }, false)
+        return
+    }
+    if s.links[n].sent == s.links[n].wire.len() {
+        s.links[n].wire.clear()
+        s.links[n].sent = 0
+    }
+    let waiting: bool = if s.hub.find(id) is .Some(p) { s.hub.peers[p].outbox.len() > 0 } else { false }
+    let more: bool = waiting || s.links[n].wire.len() > 0
+    if more == s.links[n].writing { return }
+    let interest = if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut s.poll, s.links[n].fd, std.sys.Token { raw: id }, interest) ?? ()
+    s.links[n].writing = more
+}
+
+/// Writes what's waiting everywhere, and hangs up on peers that broke a rule or never connected.
+priv fn Server.flush(mut s: Server) needs { std.sys.Poll, std.sys.Net } {
+    let ids: Vec<u64> = [l.id for l in s.links]
+    for id in ids {
+        let .Some(n) = s.find(id) else { continue() }
+        if s.links[n].dialling {
+            if mono() - s.links[n].since >= DIAL_SECONDS { s.drop_link(id, "", false) }
+            continue()
+        }
+        let .Some(p) = s.hub.find(id) else {
+            if mono() - s.links[n].since >= HANDSHAKE_SECONDS { s.drop_link(id, "", false) } else { s.write_link(id) }
+            continue()
+        }
+        if !s.hub.peers[p].fault.is_empty() {
+            let why: str = s.hub.peers[p].fault.clone()
+            s.drop_link(id, why, s.hub.peers[p].offence)
+            continue()
+        }
+        // A peer that got as far as our tip is worth redialling quickly.
+        if s.hub.peers[p].synced { if s.links[n].dial is .Some(d) { s.dials[d].wait = 1 } }
+        s.write_link(id)
+    }
+}
+
+// ---- Disk ----
+
+priv fn mark_of(path: str) -> Option<Mark> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(Mark { len: st.len, modified: st.modified, inode: st.inode })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Merges what other commands wrote (`send`, `mine`, `sync`), then writes what we learned.
+priv fn Server.exchange_locked(mut s: Server) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: [str; 2] = [std.path.join(s.dir, "blocks.dat"), std.path.join(s.dir, "mempool.dat")]
+    let changed: bool = mark_of(paths[0]) != s.marks[0] || mark_of(paths[1]) != s.marks[1]
+    if changed {
+        for raw in read_records(paths[0])? {
+            if Block.decode(raw) is .Some(b) {
+                if !s.hub.chain.has(b.header.hash()) { let _ = try s.hub.add_block(b.clone()) }
+            }
+        }
+        for raw in read_records(paths[1])? {
+            let r = std.bytes.Reader.new(raw)
+            if read_tx(mut r) is .Some(t) { let _ = s.hub.add_tx(t.clone(), 0) }
+        }
+    }
+    if s.hub.version != s.saved || changed {
+        save(s.hub.chain, s.dir)?
+        s.saved = s.hub.version
+        s.marks = [mark_of(paths[0]), mark_of(paths[1])]
+    }
+    if s.hub.book.version != s.saved_book {
+        std.sys.Fs.write_atomic(std.path.join(s.dir, "peers.dat"), std.bytes.of_str(s.hub.book.save_text()))?
+        s.saved_book = s.hub.book.version
+    }
+}
+
+/// Never waits for the lock: when another command holds it, there's a next second.
+priv fn Server.exchange(mut s: Server) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(std.path.join(s.dir, "node.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    // Closing the file also gives up the lock.
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if locked { s.exchange_locked()? }
+}
+
+/// A new key for the next reward, on disk before any block pays to it.
+priv fn reward_owner(dir: str) -> [u8; 64] needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    std.sys.Fs.with_lock(std.path.join(dir, "node.lock"), .Exclusive, { =>
+        let w = load_wallet(dir)?
+        let _ = allocate(mut w)
+        save_wallet(w, dir)?
+        w.entries[w.entries.len() - 1].owner
+    })?
+}
+
+/// The addresses that worked before. A damaged line costs only itself.
+priv fn read_book(dir: str, seed: u64) -> Book needs { std.sys.Fs } fails { std.sys.IoError } {
+    let book = Book.new(seed)
+    let path: str = std.path.join(dir, "peers.dat")
+    if std.sys.Fs.exists(path)? {
+        let raw = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+        for line in raw.into_str_lossy().lines() { if parse_addr(line) is .Some(a) { book.restore(a) } }
+    }
+    book
+}
+
+// ---- The loop ----
+
+priv fn Server.print_log(mut s: Server) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for line in std.mem.take(mut s.hub.log) { say(line)? }
+}
+
+priv fn Server.run(mut s: Server, listener: std.os.Fd, signals: std.sys.SignalWatcher, mining: bool, fixed: bool) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError, Invalid } {
+    std.sys.Poll.register(mut s.poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let owner: [u8; 64] = if mining { reward_owner(s.dir)? } else { ZERO64 }
+    let job: Option<Block> = .None
+    let job_version: u64 = 0
+    let last: u64 = 0
+    while std.sys.Signals.try_recv(signals)? is .None {
+        let _ = std.sys.Poll.wait(mut s.poll, mut ready, .Some(if mining { 0 } else { 100000000 }))?
+        for ev in ready {
+            if ev.token.raw == LISTENER {
+                s.accept_all(listener)?
+                continue()
+            }
+            let .Some(n) = s.find(ev.token.raw) else { continue() }
+            if s.links[n].dialling { s.finish_dial(n) } else if ev.readable || ev.hangup || ev.error { s.read_link(ev.token.raw) }
+        }
+
+        if mining {
+            // Restart on a new tip or transaction, and now and then so the timestamp stays true.
+            if job is .None || job_version != s.hub.version || mono() != last {
+                let fresh = s.hub.chain.template(owner, now())
+                let stale: bool = match job {
+                    .Some(old) => old.header.prev != fresh.header.prev || old.header.merkle != fresh.header.merkle || old.header.time + 5 < fresh.header.time,
+                    .None => true,
+                }
+                if stale { job = .Some(move fresh) }
+                job_version = s.hub.version
+            }
+            if job is .Some(b) {
+                let trial = b.clone()
+                let solved: bool = mine_some(mut trial, MINE_SLICE)
+                if solved {
+                    let hash = trial.header.hash()
+                    let count: u64 = trial.txs.len()
+                    s.hub.unix = now()
+                    let _ = s.hub.add_block(move trial)?
+                    s.hub.log.push("mined ${short(hash)}, height ${s.hub.chain.height()}, $count tx")
+                    owner = reward_owner(s.dir)?
+                    job = .None
+                } else {
+                    job = .Some(move trial)
+                }
+            }
+        }
+
+        if mono() != last {
+            last = mono()
+            s.exchange()?
+            s.dial_all(fixed)?
+        }
+        s.hub.tick(now(), mono())
+        s.flush()
+        s.print_log()?
+    }
+}
+
+pub fn cmd_serve(dir: str, o: ServeOptions) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError, Invalid } {
+    // Watched before anything else, so an early Ctrl-C still ends cleanly.
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { signals.close() ?? () }
+    let chain = std.sys.Fs.with_lock(std.path.join(dir, "node.lock"), .Shared, { => load(dir)? })?
+    let raw: Vec<u8> = random32()?
+    let tag: [u8; 8] = [0; 8]
+    // Sent to every peer, so what steers our choices comes from other bytes.
+    let seed: u64 = 0
+    for i in 0..8 {
+        tag[i] = raw[i]
+        seed = seed << 8 | raw[8 + i].to_u64()
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(socket_addr(o.listen), std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail Invalid { why: "can't listen on ${o.listen.text()}" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let dials: Vec<Dial> = [Dial { addr, linked: false, next: 0, wait: 1 } for addr in o.peers]
+    let s = Server {
+        hub: Hub.new(move chain, tag, now(), mono()), gate: Gate.new(), links: [], dials, poll: std.sys.Poll.open()?,
+        next_id: 1, dir: dir.clone(), marks: [.None, .None], saved: 0, saved_book: 0,
+    }
+    s.hub.listen = Addr { ip: o.listen.ip, port: std.sys.Net.local_port(listener)? }
+    s.hub.book = read_book(dir, seed)?
+    s.saved_book = s.hub.book.version
+    say("listening on ${s.hub.listen.text()}, height ${s.hub.chain.height()}${if o.mining { ", mining" } else { "" }}")?
+    s.run(listener, signals, o.mining, o.fixed)?
+    for l in s.links { close_raw(l.fd) }
+    std.sys.Poll.close(mut s.poll) ?? ()
+    // The last word waits for the lock: nothing learned may be lost.
+    std.sys.Fs.with_lock(std.path.join(dir, "node.lock"), .Exclusive, { => s.exchange_locked()? })?
+    say("stopped at height ${s.hub.chain.height()}")?
+}

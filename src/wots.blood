@@ -1,0 +1,154 @@
+/// WOTS+ one-time signatures, exactly as FIPS 205 (SLH-DSA-SHA2-256s) builds them:
+/// n = 32, w = 16, len = 67 chains. Security rests only on SHA-256/SHA-512, so neither
+/// Shor's algorithm nor the lattice attacks on ML-DSA apply.
+///
+/// A key pair is two 32-byte seeds. One key signs ONE 32-byte message: every signature
+/// reveals one node per chain, and a second signature on another digest reveals more,
+/// which lets anyone forge. `qbtc` makes sure a key is never used twice.
+///
+/// The address is fixed to layer 0, tree 0, key pair 0; uniqueness comes from the seeds.
+namespace qbtc.wots
+
+pub const SEED_LEN: u64 = 32
+/// The public key is PK.seed followed by the root of the 67 chains.
+pub const PK_LEN: u64 = 64
+pub const SIG_LEN: u64 = 2144
+
+priv const LEN1: u64 = 64
+priv const LEN2: u64 = 3
+priv const LEN: u64 = 67
+priv const STEPS: u64 = 15
+
+priv const ZERO32: [u8; 32] = [0; 32]
+priv const ZERO96: [u8; 96] = [0; 96]
+
+/// FIPS 205 compressed address: layer 0, tree 0, `kind`, key pair 0, `chain`, `at`.
+/// Kinds: 0 hash chain, 1 public-key compression, 5 secret-value generation.
+priv fn adrs(kind: u8, chain: u32, at: u32) -> [u8; 22] {
+    let out: [u8; 22] = [0; 22]
+    out[9] = kind
+    for i in 0..4 {
+        let shift: u64 = 8 * (3 - i)
+        out[14 + i] = ((chain.to_u64() >> shift) & 255).to_u8()
+        out[18 + i] = ((at.to_u64() >> shift) & 255).to_u8()
+    }
+    out
+}
+
+/// PRF: the secret value at the bottom of chain `ix`.
+priv fn prf(pk_seed: [u8], sk_seed: [u8], ix: u32) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(pk_seed)
+    h.update(ZERO32)
+    h.update(adrs(5, ix, 0))
+    h.update(sk_seed)
+    h.finish()
+}
+
+/// F: one step of a hash chain.
+priv fn step(pk_seed: [u8], ix: u32, at: u32, x: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(pk_seed)
+    h.update(ZERO32)
+    h.update(adrs(0, ix, at))
+    h.update(x)
+    h.finish()
+}
+
+/// chain(x, start, steps): F applied `steps` times, starting at hash index `start`.
+priv fn walk(mut x: [u8; 32], start: u64, steps: u64, pk_seed: [u8], ix: u32) -> [u8; 32] {
+    let at = start
+    while at < start + steps {
+        x = step(pk_seed, ix, at.to_u32(), x)
+        at += 1
+    }
+    x
+}
+
+/// T_len: compress the 67 chain ends (or many chain values) into one 32-byte root.
+/// Category 5 uses SHA-512 here, per FIPS 205 Section 11.2.2.
+priv fn compress(pk_seed: [u8], parts: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha512.new()
+    h.update(pk_seed)
+    h.update(ZERO96)
+    h.update(adrs(1, 0, 0))
+    h.update(parts)
+    let full: [u8; 64] = h.finish()
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = full[i] }
+    out
+}
+
+/// The base-16 digits of the digest, then the three checksum digits.
+priv fn digits(msg: [u8]) -> [u64; 67] {
+    let d: [u64; 67] = [0; 67]
+    for i in 0..32 {
+        d[i * 2] = (msg[i] >> 4).to_u64()
+        d[i * 2 + 1] = (msg[i] & 15).to_u64()
+    }
+    let sum: u64 = 0
+    for i in 0..LEN1 { sum += STEPS - d[i] }
+    // 12 checksum bits followed by 4 zero bits: two bytes, read as three digits.
+    let c: u64 = sum << 4
+    d[LEN1] = (c >> 12) & 15
+    d[LEN1 + 1] = (c >> 8) & 15
+    d[LEN1 + 2] = (c >> 4) & 15
+    d
+}
+
+/// The root of the 67 chains: the second half of the public key.
+priv fn root_of(pk_seed: [u8], sk_seed: [u8]) -> [u8; 32] {
+    let parts = std.bytes.Bytes.with_capacity(LEN * SEED_LEN)
+    for i in 0..LEN {
+        let ix = i.to_u32()
+        let start = prf(pk_seed, sk_seed, ix)
+        parts.push_bytes(walk(mut start, 0, STEPS, pk_seed, ix))
+    }
+    compress(pk_seed, parts.view_of())
+}
+
+/// The full public key: PK.seed followed by the root. Derived from the secret seed.
+pub fn public_key(sk_seed: [u8], pk_seed: [u8]) -> Vec<u8> requires sk_seed.len == SEED_LEN && pk_seed.len == SEED_LEN {
+    let out: Vec<u8> = pk_seed.to_vec()
+    out.push_bytes(root_of(pk_seed, sk_seed))
+    out
+}
+
+/// Signs `msg` (32 bytes). Never call this twice with the same seeds.
+pub fn sign(sk_seed: [u8], pk_seed: [u8], msg: [u8]) -> Vec<u8> requires sk_seed.len == SEED_LEN && pk_seed.len == SEED_LEN && msg.len == 32 {
+    let d = digits(msg)
+    let out = std.bytes.Bytes.with_capacity(SIG_LEN)
+    for i in 0..LEN {
+        let ix = i.to_u32()
+        let start = prf(pk_seed, sk_seed, ix)
+        out.push_bytes(walk(mut start, 0, d[i], pk_seed, ix))
+    }
+    out.into_vec()
+}
+
+/// The public key, or rather its root, that `sig` on `msg` implies for `pk_seed`.
+/// A signature is valid only if this lands on the root the owner hash committed to.
+fn root_from_sig(pk_seed: [u8], msg: [u8], sig: [u8]) -> [u8; 32] requires sig.len == SIG_LEN && msg.len == 32 {
+    let d = digits(msg)
+    let parts = std.bytes.Bytes.with_capacity(SIG_LEN)
+    for i in 0..LEN {
+        let at = i * SEED_LEN
+        let node = to32(sig[at..at + SEED_LEN])
+        parts.push_bytes(walk(mut node, d[i], STEPS - d[i], pk_seed, i.to_u32()))
+    }
+    compress(pk_seed, parts.view_of())
+}
+
+priv fn to32(d: [u8]) -> [u8; 32] requires d.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = d[i] }
+    out
+}
+
+/// Whether `sig` is a valid signature of `msg` under `public` (PK.seed || root).
+/// Safe on hostile input: wrong lengths are simply invalid.
+pub fn verify(public: [u8], msg: [u8], sig: [u8]) -> bool {
+    if public.len != PK_LEN || sig.len != SIG_LEN || msg.len != 32 { return false }
+    let root = root_from_sig(public[0..SEED_LEN], msg, sig)
+    std.crypto.ct_eq(root, public[SEED_LEN..PK_LEN])
+}
