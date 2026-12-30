@@ -52,8 +52,9 @@ priv fn Secure.derive(mut s: Secure, public: [u8], cipher: [u8], shared: [u8], d
         let keys: Vec<u8> = std.crypto.hkdf_sha384_expand(prk, "qbtc transport keys", 64)?
         let forth = std.crypto.AesGcmKey.new(keys[0..32])?
         let back = std.crypto.AesGcmKey.new(keys[32..64])?
-        s.send_key = .Some(if dialled { forth } else { back })
-        s.receive_key = .Some(if dialled { back } else { forth })
+        let (send, receive) = if dialled { (forth, back) } else { (back, forth) }
+        s.send_key = .Some(send)
+        s.receive_key = .Some(receive)
         true
     } catch {
         std.crypto.HkdfError.OutputTooLong => false
